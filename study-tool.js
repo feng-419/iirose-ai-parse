@@ -1,5 +1,5 @@
 /*!
- * 学习计时 · Study Timer v4.1.0
+ * 学习计时 · Study Timer v4.1.1
  * 悬浮按钮 + 正计时 / 番茄循环 + 记录表
  *
  * 取舍：不做任务表、不做白噪音、不做通知 —— 一个「整体命名」+ 一张极简记录表代替。
@@ -14,7 +14,7 @@
   if (window.__STUDY_TIMER__) return;
   window.__STUDY_TIMER__ = true;
 
-  var VERSION = '4.1.0';
+  var VERSION = '4.1.1';
   var KEY = 'wbStudyTimer.v4';
   var SEC = 1000;
   var MIN = 60000;
@@ -34,6 +34,7 @@
     round: 1,
     label: '',
     recs: [],                         /* [{ t, name, focus }] 单位秒，只记专注 */
+    stash: { up: null, cycle: null }, /* 两个模式各自的计时状态，切换时互不打断 */
     ui: { x: null, y: null, view: 'timer' }
   };
 
@@ -54,6 +55,7 @@
       if (d.phase === 'focus' || d.phase === 'brk' || d.phase === 'long') S.phase = d.phase;
       if (typeof d.label === 'string') S.label = d.label;
       if (Array.isArray(d.recs)) S.recs = d.recs;
+      if (d.stash) for (var m in S.stash) if (d.stash[m]) S.stash[m] = d.stash[m];
       if (d.ui) for (var u in S.ui) if (d.ui[u] !== undefined) S.ui[u] = d.ui[u];
       S.round = Math.max(1, d.round || 1);
       S.elapsed = Math.max(0, d.elapsed || 0);
@@ -83,7 +85,7 @@
         localStorage.setItem(KEY, JSON.stringify({
           cfg: S.cfg, mode: S.mode, phase: S.phase, run: S.run, remain: S.remain,
           endAt: S.endAt, elapsed: S.elapsed, startAt: S.startAt, round: S.round,
-          label: S.label, recs: S.recs, ui: S.ui
+          stash: S.stash, label: S.label, recs: S.recs, ui: S.ui
         }));
       } catch (e) {}
     }, 180);
@@ -732,14 +734,23 @@
 
   function setMode(mode) {
     if (S.mode === mode) return;
-    settle();
+    /* 两个计时器各自保留状态：切走不打断，切回来接着走 */
+    S.stash[S.mode] = snapState();
     S.mode = mode;
-    S.run = false;
-    S.endAt = 0;
-    S.elapsed = 0;
-    S.startAt = 0;
-    if (mode === 'cycle') { S.phase = 'focus'; S.remain = total(); }
-    loop(false);
+    var keep = S.stash[mode];
+    if (keep) {
+      for (var k in keep) if (keep[k] !== undefined) S[k] = keep[k];
+    } else {
+      S.run = false; S.endAt = 0; S.elapsed = 0; S.startAt = 0;
+      S.phase = 'focus'; S.remain = total();
+    }
+    /* 番茄在这一侧已经走到点：补一次结算，别让它停在 00:00 */
+    if (S.run && mode === 'cycle' && S.endAt && S.endAt <= Date.now()) {
+      S.remain = 0;
+      phaseDone();
+    } else {
+      loop(!!S.run);
+    }
     render();
     save();
   }
@@ -766,13 +777,13 @@
     recDirty = true;
   }
 
-  /* 切模式前把当前这段结清（只结算专注） */
-  function settle() {
-    var ms = 0;
-    if (S.mode === 'up') ms = elapsedNow();
-    else if (S.phase === 'focus') ms = total() - remainNow();
-    else return;
-    if (ms >= MIN_LOG) addRec(S.label, Math.round(ms / SEC));
+  /* 切模式时把当前计时器的状态整体存档（不结算、不清零） */
+  var MODE_KEYS = ['run', 'endAt', 'remain', 'elapsed', 'startAt', 'phase'];
+
+  function snapState() {
+    var o = {};
+    for (var i = 0; i < MODE_KEYS.length; i++) o[MODE_KEYS[i]] = S[MODE_KEYS[i]];
+    return o;
   }
 
   function loop(on) {
