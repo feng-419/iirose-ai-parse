@@ -1,5 +1,5 @@
 /*!
- * 学习计时 · Study Timer v4.3.0
+ * 学习计时 · Study Timer v4.3.1
  * 悬浮按钮 + 正计时 / 番茄循环 + 记录表
  *
  * 取舍：不做任务表、不做白噪音、不做通知 —— 一个「整体命名」+ 一张极简记录表代替。
@@ -12,7 +12,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '4.3.0';
+  var VERSION = '4.3.1';
   var KEY = 'wbStudyTimer.v4';
   var SEC = 1000;
   var MIN = 60000;
@@ -183,18 +183,21 @@
 
     '.wrap{--bg:rgba(255,255,255,.94);--solid:#fff;--fg:#17171b;--sub:#8d8d95;--line:rgba(20,20,25,.09);',
     '--field:rgba(20,20,25,.05);--field2:rgba(20,20,25,.1);--accent:#e2604d;--soft:rgba(226,96,77,.13);',
-    '--fab-bg:#ffffff;--fab-fg:#17171b;--fab-line:rgba(20,20,25,.13);--fab-dot:rgba(20,20,25,.12);',
+    '--fab-bg:#ffffff;--fab-fg:#17171b;--fab-line:rgba(20,20,25,.32);--fab-dot:rgba(20,20,25,.2);',
+    '--fab-rim:rgba(20,20,25,.14);',
     '--shadow:0 20px 54px -16px rgba(19,19,26,.26),0 2px 8px rgba(19,19,26,.06);}',
     '.wrap[data-theme=dark]{--bg:rgba(24,24,27,.95);--solid:#1b1b1f;--fg:#f1f1f4;--sub:#86868f;',
     '--line:rgba(255,255,255,.1);--field:rgba(255,255,255,.07);--field2:rgba(255,255,255,.14);',
     '--accent:#ef6d59;--soft:rgba(239,109,89,.17);',
-    '--fab-bg:#202024;--fab-fg:#f4f4f7;--fab-line:rgba(255,255,255,.16);--fab-dot:rgba(255,255,255,.18);',
+    '--fab-bg:#202024;--fab-fg:#f4f4f7;--fab-line:rgba(255,255,255,.30);--fab-dot:rgba(255,255,255,.24);',
+    '--fab-rim:rgba(0,0,0,.5);',
     '--shadow:0 22px 58px -14px rgba(0,0,0,.62),0 2px 8px rgba(0,0,0,.35);}',
 
     /* 悬浮按钮：不透明实底 + 明确描边，保证浅色页面/浅色主题下也有对比 */
-    '.fab{position:fixed;width:46px;height:46px;border-radius:50%;display:grid;place-items:center;',
-    'background:var(--fab-bg);color:var(--fab-fg);border:1px solid var(--fab-line);',
-    'box-shadow:0 8px 22px -8px rgba(16,16,22,.34),0 1px 3px rgba(16,16,22,.14);',
+    '.wrap .fab{position:fixed;width:46px;height:46px;border-radius:50%;display:grid;place-items:center;',
+    'background:var(--fab-bg);color:var(--fab-fg);border:1.5px solid var(--fab-line);',
+    /* 外圈一道对比环：浅色页面白底、深色页面黑底都能把按钮“抠”出来 */
+    'box-shadow:0 0 0 1px var(--fab-rim),0 8px 22px -8px rgba(16,16,22,.34),0 1px 3px rgba(16,16,22,.14);',
     'pointer-events:auto;touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none;',
     'transition:transform .18s ' + EASE + ';}',
     '.fab:hover{transform:scale(1.05);}',
@@ -321,7 +324,7 @@
     '.view[data-view=settings].is-on,.view[data-view=timer].is-on{display:flex;flex-direction:column;min-height:100%;}',
     '.view[data-view=settings].no-long .long-only{display:none;}',
     /* 关掉长休息后少两行，加高行距填满固定内容区，避免底部出现大片空白 */
-    '.view[data-view=settings].no-long .row2{padding:15px 0;}',
+    '.view[data-view=settings].no-long .row2{padding:17px 0;}',
     '.step{display:flex;align-items:center;gap:1px;background:var(--field);border-radius:9px;padding:2px;}',
     '.step button{width:24px;height:24px;border-radius:7px;color:var(--sub);font-size:14px;line-height:1;',
     'display:grid;place-items:center;transition:background .15s,color .15s,transform .1s;}',
@@ -335,9 +338,7 @@
     'background:var(--solid);box-shadow:0 1px 3px rgba(0,0,0,.22);transition:transform .22s ' + EASE + ';}',
     '.sw input:checked+i{background:var(--accent);}',
     '.sw input:checked+i::after{transform:translateX(15px);}',
-    '.foot{display:flex;align-items:center;justify-content:space-between;padding-top:12px;margin-top:auto;font-size:11px;}',
-    '.foot button{color:var(--sub);transition:color .15s;}',
-    '.foot button:hover{color:var(--accent);}',
+    '.foot{display:flex;align-items:center;justify-content:flex-end;padding-top:12px;margin-top:auto;font-size:11px;}',
     '.mark{font-size:13px;color:var(--sub);opacity:.55;letter-spacing:.12em;user-select:none;-webkit-user-select:none;}',
 
     '@media (prefers-reduced-motion:reduce){',
@@ -456,7 +457,7 @@
       '<label class="sw"><input type="checkbox" data-role="sound"><i></i></label></div>',
       '<div class="row2"><span>深色模式</span>',
       '<label class="sw"><input type="checkbox" data-role="dark"><i></i></label></div>',
-      '<div class="foot"><button type="button" data-role="back">返回</button><span class="mark">風</span></div>',
+      '<div class="foot"><span class="mark">風</span></div>',
       '</div>',
 
       '</div>'
@@ -485,7 +486,6 @@
     q('[data-role=gear]').addEventListener('click', function () {
       showView(S.ui.view === 'settings' ? 'timer' : 'settings');
     });
-    q('[data-role=back]').addEventListener('click', function () { showView('timer'); });
 
     Array.prototype.forEach.call(panel.querySelectorAll('[data-mode]'), function (b) {
       b.addEventListener('click', function () { setMode(b.getAttribute('data-mode')); });
