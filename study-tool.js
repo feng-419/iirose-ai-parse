@@ -1,5 +1,5 @@
 /*!
- * 学习计时 · Study Timer v4.3.1
+ * 学习计时 · Study Timer v4.3.2
  * 悬浮按钮 + 正计时 / 番茄循环 + 记录表
  *
  * 取舍：不做任务表、不做白噪音、不做通知 —— 一个「整体命名」+ 一张极简记录表代替。
@@ -12,7 +12,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '4.3.1';
+  var VERSION = '4.3.2';
   var KEY = 'wbStudyTimer.v4';
   var SEC = 1000;
   var MIN = 60000;
@@ -225,6 +225,10 @@
     'pointer-events:none;opacity:0;transform:translateY(10px) scale(.97);',
     'transition:opacity .26s ' + EASE + ',transform .26s ' + EASE + ';}',
     '.panel[data-open="1"]{opacity:1;transform:none;pointer-events:auto;}',
+    /* 不支持毛玻璃的浏览器（多数安卓 WebView）：改全不透明，避免面板透出底下的字 */
+    '@supports not ((-webkit-backdrop-filter:blur(4px)) or (backdrop-filter:blur(4px))){',
+    '.panel{background:var(--solid);}',
+    '}',
     '.panel[data-open="0"]{transition-duration:.16s;transition-timing-function:cubic-bezier(.4,0,1,1);}',
 
     '.head{flex:none;display:flex;align-items:center;justify-content:space-between;padding:12px 12px 4px;}',
@@ -297,17 +301,26 @@
     '.name input::placeholder{color:var(--sub);}',
 
     /* 记录表 */
-    '.thead{display:grid;grid-template-columns:1fr 52px;gap:8px;padding:6px 8px 5px;',
+    '.thead{display:grid;grid-template-columns:1fr 52px 22px;gap:8px;padding:6px 8px 5px;',
     'font-size:10.5px;color:var(--sub);letter-spacing:.06em;border-bottom:1px solid var(--line);}',
     '.thead span:nth-child(n+2){text-align:right;}',
     '.day{margin-top:10px;}',
     '.dayh{display:flex;align-items:baseline;justify-content:space-between;padding:0 8px 4px;',
     'font-size:10.5px;color:var(--sub);letter-spacing:.05em;}',
     '.dayh b{font-weight:500;color:var(--fg);font-size:10.5px;}',
-    '.row{display:grid;grid-template-columns:1fr 52px;gap:8px;align-items:center;',
+    '.row{display:grid;grid-template-columns:1fr 52px 22px;gap:8px;align-items:center;',
     'padding:7px 8px;border-radius:8px;font-size:12px;font-variant-numeric:tabular-nums;',
     'animation:rowIn .28s ' + EASE + ' both;animation-delay:calc(var(--i,0) * 22ms);}',
     '.row:hover{background:var(--field);}',
+    '.row .del{width:22px;height:22px;display:grid;place-items:center;border-radius:6px;',
+    'color:var(--sub);opacity:.5;transition:opacity .15s,color .15s,background .15s;}',
+    '.row .del svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.6;',
+    'stroke-linecap:round;stroke-linejoin:round;}',
+    '.row:hover .del{opacity:.9;}',
+    '.row .del:hover{opacity:1;color:var(--accent);background:var(--soft);}',
+    '.row .del:active{transform:scale(.9);}',
+    '.row.gone{animation:rowOut .2s ' + EASE + ' forwards;}',
+    '@keyframes rowOut{to{opacity:0;transform:translateX(8px);}}',
     '@keyframes rowIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}',
     '.row u{text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
     '.row b{font-weight:400;text-align:right;color:var(--sub);}',
@@ -356,6 +369,7 @@
     timer: '<svg class="glyph" viewBox="0 0 24 24"><path d="M9.6 3h4.8"/><path d="M12 3v3.1"/><circle cx="12" cy="13.7" r="7.1"/><path d="M12 13.7V10.2"/><path d="M17.3 7.9l1.6-1.6"/></svg>',
     gear: SV('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'),
     recs: SV('<path d="M4 6h16M4 12h16M4 18h10"/>'),
+    trash: SV('<path d="M4 7h16"/><path d="M9 7V5.2A1.2 1.2 0 0 1 10.2 4h3.6A1.2 1.2 0 0 1 15 5.2V7"/><path d="M6.5 7l.9 11.6A2 2 0 0 0 9.4 20.5h5.2a2 2 0 0 0 2-1.9L17.5 7"/><path d="M10.5 11v5.5"/><path d="M13.5 11v5.5"/>'),
     close: SV('<path d="M18 6L6 18M6 6l12 12"/>'),
     tag: SV('<path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0l-7-7A2 2 0 0 1 3 12.2V5a2 2 0 0 1 2-2h7.2a2 2 0 0 1 1.4.6l7 7a2 2 0 0 1 0 2.8z"/><circle cx="8" cy="8" r="1.2"/>'),
     empty: SV('<circle cx="12" cy="12" r="9"/><path d="M12 8v4l3 2"/>')
@@ -437,7 +451,7 @@
 
       /* 记录 */
       '<div class="view" data-view="records">',
-      '<div class="thead"><span>名称</span><span>专注</span></div>',
+      '<div class="thead"><span>名称</span><span>专注</span><span></span></div>',
       '<div data-role="recList"></div>',
       '</div>',
 
@@ -485,6 +499,19 @@
     });
     q('[data-role=gear]').addEventListener('click', function () {
       showView(S.ui.view === 'settings' ? 'timer' : 'settings');
+    });
+
+    /* 记录行右侧垃圾桶：先滑出，再重排（重排会更新当天合计） */
+    q('[data-role=recList]').addEventListener('click', function (e) {
+      var b = e.target.closest && e.target.closest('[data-del]');
+      if (!b) return;
+      var i = parseInt(b.getAttribute('data-del'), 10);
+      if (isNaN(i) || i < 0 || i >= S.recs.length) return;
+      b.parentNode.classList.add('gone');
+      S.recs.splice(i, 1);
+      recDirty = true;
+      save();
+      setTimeout(function () { renderRecords(true); }, 190);
     });
 
     Array.prototype.forEach.call(panel.querySelectorAll('[data-mode]'), function (b) {
@@ -622,6 +649,7 @@
   var anchor = null;
 
   function placePanel(remeasure) {
+    var pw = panel.offsetWidth || 284;                 /* 窄屏下面板会变成 100vw-20 */
     if (!anchor || remeasure) {
       var f = fab.getBoundingClientRect();
       var h = panel.offsetHeight || 352;              /* 面板高度固定，实测一次即可 */
@@ -630,12 +658,12 @@
         above: above,
         fabTop: f.top,
         fabBottom: f.top + f.height,
-        left: f.left + f.width / 2 - 142
+        left: f.left + f.width / 2 - pw / 2
       };
     }
     var a = anchor;
     var pad = 10;
-    var left = Math.min(Math.max(pad, a.left), Math.max(pad, window.innerWidth - 284 - pad));
+    var left = Math.min(Math.max(pad, a.left), Math.max(pad, window.innerWidth - pw - pad));
     panel.style.left = left + 'px';
     if (a.above) {
       var bottom = Math.max(pad, window.innerHeight - a.fabTop + 12);
@@ -956,6 +984,7 @@
         html += '<div class="row" style="--i:' + idx + '">' +
           '<u>' + esc(r.name || '未命名') + '</u>' +
           '<b class="on">' + mins(r.focus || 0) + '′</b>' +
+          '<button class="del" type="button" data-del="' + S.recs.indexOf(r) + '" title="删除">' + IC.trash + '</button>' +
           '</div>';
       });
       html += '</div>';
