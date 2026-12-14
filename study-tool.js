@@ -1,18 +1,18 @@
 /*!
- * 学习计时 · Study Timer v4.2.1
+ * 学习计时 · Study Timer v4.3.0
  * 悬浮按钮 + 正计时 / 番茄循环 + 记录表
  *
  * 取舍：不做任务表、不做白噪音、不做通知 —— 一个「整体命名」+ 一张极简记录表代替。
  * 番茄钟是单一循环：专注 → 休息（每 N 轮长休息）→ 专注 → …，可随时提前切换。
  *
  * 单文件、零依赖、Shadow DOM 隔离：<script src=".../study-tool.js"></script>
- * 地址固定即可：加载后自检一次，文件版本变了就原地接管，不用改 <script src>。
+ * 地址固定即可：加载后去镜像自检版本，有新版就原地接管，<script src> 永远不用改。
  * 图标取自 Lucide（MIT）。动效参数取自通用 UI motion 参考（expo-out 入场 / 线性进度 / 按压 0.98）。
  */
 (function () {
   'use strict';
 
-  var VERSION = '4.2.1';
+  var VERSION = '4.3.0';
   var KEY = 'wbStudyTimer.v4';
   var SEC = 1000;
   var MIN = 60000;
@@ -30,6 +30,12 @@
   else if (!/[?&]_st=\d+/.test(SELFSRC)) window.__studyTimerSrc = SELFSRC;
 
   var IS_PROBE = /[?&]_st=\d+/.test(SELFSRC);   /* 探针副本：只负责比对，不再往下探 */
+
+  /* 更新源：云端镜像没有强缓存，永远是刚刚部署的那份。
+     从 jsDelivr 等带缓存的分发点加载时，靠它把版本顶上来。 */
+  var MIRROR = 'https://study-tool-06309.app.workbuddy.host/study-tool.js?sharecode=D5FNCE567N';
+
+  function onMirror(src) { return !!src && src.indexOf('//study-tool-06309.app.workbuddy.host/') > -1; }
 
   function vparts(v) {
     return String(v || '').split('.').map(function (n) { return parseInt(n, 10) || 0; });
@@ -1047,12 +1053,13 @@
     setTimeout(probe, 1200);
   }
 
-  /* 拉一份自己的最新副本（带 _st 时间戳，绕过一切缓存） */
+  /* 拉一份最新副本（带 _st 时间戳，绕过浏览器缓存） */
   function probe() {
-    if (IS_PROBE || !SELFSRC || window.__studyTimerProbed) return;
+    if (IS_PROBE || window.__studyTimerProbed) return;
+    if (onMirror(SELFSRC)) return;         /* 本身就来自最新镜像，没什么可比的 */
     window.__studyTimerProbed = true;
     var s = document.createElement('script');
-    s.src = SELFSRC + (SELFSRC.indexOf('?') >= 0 ? '&' : '?') + '_st=' + Date.now();
+    s.src = MIRROR + '&_st=' + Date.now();
     s.async = true;
     s.onerror = function () {};
     (document.head || document.documentElement).appendChild(s);
