@@ -1,24 +1,48 @@
 /*!
- * 学习计时 · Study Timer v4.1.1
+ * 学习计时 · Study Timer v4.2.1
  * 悬浮按钮 + 正计时 / 番茄循环 + 记录表
  *
  * 取舍：不做任务表、不做白噪音、不做通知 —— 一个「整体命名」+ 一张极简记录表代替。
  * 番茄钟是单一循环：专注 → 休息（每 N 轮长休息）→ 专注 → …，可随时提前切换。
  *
  * 单文件、零依赖、Shadow DOM 隔离：<script src=".../study-tool.js"></script>
+ * 地址固定即可：加载后自检一次，文件版本变了就原地接管，不用改 <script src>。
  * 图标取自 Lucide（MIT）。动效参数取自通用 UI motion 参考（expo-out 入场 / 线性进度 / 按压 0.98）。
  */
 (function () {
   'use strict';
 
-  if (window.__STUDY_TIMER__) return;
-  window.__STUDY_TIMER__ = true;
-
-  var VERSION = '4.1.1';
+  var VERSION = '4.2.1';
   var KEY = 'wbStudyTimer.v4';
   var SEC = 1000;
   var MIN = 60000;
   var MIN_LOG = MIN;                  /* 不足 1 分钟不入账 */
+
+  /* ---------------------------------------------------------- 同址自更新 */
+  /* 页面加载后偷偷拉一份自己的最新文件；版本不同就销毁旧实例、原地接管。
+     这样 <script src> 永远不用改（也就没有 ?v= 的事）。 */
+
+  var SELFSRC = (function () {
+    var el = document.currentScript;
+    return (el && el.src) || '';
+  })();
+  if (!SELFSRC) SELFSRC = window.__studyTimerSrc || '';
+  else if (!/[?&]_st=\d+/.test(SELFSRC)) window.__studyTimerSrc = SELFSRC;
+
+  var IS_PROBE = /[?&]_st=\d+/.test(SELFSRC);   /* 探针副本：只负责比对，不再往下探 */
+
+  function vparts(v) {
+    return String(v || '').split('.').map(function (n) { return parseInt(n, 10) || 0; });
+  }
+
+  function isNewer(a, b) {
+    var x = vparts(a), y = vparts(b), n = Math.max(x.length, y.length);
+    for (var i = 0; i < n; i++) {
+      var p = x[i] || 0, q = y[i] || 0;
+      if (p !== q) return p > q;
+    }
+    return false;
+  }
 
   var CFG0 = { focus: 25, brk: 5, longOn: false, long: 15, every: 4, sound: true, dark: null };
 
@@ -78,17 +102,20 @@
   }
 
   var saveT = 0;
+
+  function writeState() {
+    try {
+      localStorage.setItem(KEY, JSON.stringify({
+        cfg: S.cfg, mode: S.mode, phase: S.phase, run: S.run, remain: S.remain,
+        endAt: S.endAt, elapsed: S.elapsed, startAt: S.startAt, round: S.round,
+        stash: S.stash, label: S.label, recs: S.recs, ui: S.ui
+      }));
+    } catch (e) {}
+  }
+
   function save() {
     clearTimeout(saveT);
-    saveT = setTimeout(function () {
-      try {
-        localStorage.setItem(KEY, JSON.stringify({
-          cfg: S.cfg, mode: S.mode, phase: S.phase, run: S.run, remain: S.remain,
-          endAt: S.endAt, elapsed: S.elapsed, startAt: S.startAt, round: S.round,
-          stash: S.stash, label: S.label, recs: S.recs, ui: S.ui
-        }));
-      } catch (e) {}
-    }, 180);
+    saveT = setTimeout(writeState, 180);
   }
 
   /* ---------------------------------------------------------- 时间 */
@@ -330,6 +357,7 @@
   /* ---------------------------------------------------------- 构建 */
 
   var root, shadow, wrap, fab, fabT, panel, arc, fabArc, ticker = 0, overdue = false;
+  var visHandler = null, mqObj = null, mqHandler = null;
   var recDirty = true;                /* 记录只在数据变化时重建，避免计时刷新导致列表跳动 */
   var CIRC = 2 * Math.PI * 72;
   var FCIRC = 2 * Math.PI * 20.5;
@@ -506,9 +534,10 @@
     document.addEventListener('keydown', onKey, true);
     document.addEventListener('click', onDocClick, true);
     window.addEventListener('resize', onResize, { passive: true });
-    document.addEventListener('visibilitychange', function () {
+    visHandler = function () {
       if (!document.hidden) render();
-    });
+    };
+    document.addEventListener('visibilitychange', visHandler);
   }
 
   function realTarget(e) {
@@ -1008,22 +1037,62 @@
     if (S.run) loop(true);
     if (window.matchMedia) {
       try {
-        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () {
+        mqObj = window.matchMedia('(prefers-color-scheme: dark)');
+        mqHandler = function () {
           if (S.cfg.dark === null || S.cfg.dark === undefined) { applyTheme(); renderSettings(); }
-        });
+        };
+        mqObj.addEventListener('change', mqHandler);
       } catch (e) {}
     }
+    setTimeout(probe, 1200);
   }
 
-  window.StudyTimer = {
+  /* 拉一份自己的最新副本（带 _st 时间戳，绕过一切缓存） */
+  function probe() {
+    if (IS_PROBE || !SELFSRC || window.__studyTimerProbed) return;
+    window.__studyTimerProbed = true;
+    var s = document.createElement('script');
+    s.src = SELFSRC + (SELFSRC.indexOf('?') >= 0 ? '&' : '?') + '_st=' + Date.now();
+    s.async = true;
+    s.onerror = function () {};
+    (document.head || document.documentElement).appendChild(s);
+  }
+
+  /* 被新版本接管前，把现场收拾干净：停表、落盘、摘监听、拆 DOM */
+  function destroy() {
+    clearInterval(ticker);
+    clearTimeout(saveT);
+    clearTimeout(flashT);
+    writeState();
+    document.removeEventListener('keydown', onKey, true);
+    document.removeEventListener('click', onDocClick, true);
+    window.removeEventListener('resize', onResize);
+    if (visHandler) document.removeEventListener('visibilitychange', visHandler);
+    if (mqObj && mqHandler) { try { mqObj.removeEventListener('change', mqHandler); } catch (e) {} }
+    if (ac) { try { ac.close(); } catch (e) {} }
+    if (root && root.parentNode) root.parentNode.removeChild(root);
+    root = shadow = wrap = fab = fabT = panel = arc = fabArc = null;
+  }
+
+  var api = {
     version: VERSION,
     open: open,
     close: close,
     toggle: function () { isOpen() ? close() : open(); },
     start: start,
     pause: pause,
+    destroy: destroy,
     state: function () { return S; }
   };
+
+  /* 同页面被加载第二次：新版本就接管，旧版本/同版本直接退场 */
+  var prev = window.__studyTimer;
+  if (prev) {
+    if (!isNewer(VERSION, prev.version)) return;
+    try { prev.destroy(); } catch (e) {}
+  }
+  window.__studyTimer = api;
+  window.StudyTimer = api;
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', mount);
