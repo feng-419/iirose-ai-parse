@@ -1,5 +1,5 @@
 /*!
- * 学习计时 · Study Timer v5.4.0
+ * 学习计时 · Study Timer v5.4.1
  * 悬浮按钮 + 正计时 / 番茄循环 / 节拍器 + 记录表
  *
  * 三个模块，各自独立又互相联动：
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '5.4.0';
+  var VERSION = '5.4.1';
   var KEY = 'wbStudyTimer.v4';
   var SEC = 1000;
   var MIN = 60000;
@@ -41,8 +41,10 @@
   var IS_PROBE = /[?&]_st=\d+/.test(SELFSRC);   /* 探针副本：只负责比对，不再往下探 */
 
   /* 更新源：云端镜像没有强缓存，永远是刚刚部署的那份。
-     从 jsDelivr 等带缓存的分发点加载时，靠它把版本顶上来。 */
+     从 jsDelivr 等带缓存的分发点加载时，靠它把版本顶上来；
+     镜像冷启动偶发 502 时再换回 jsDelivr 带时间戳兜底。 */
   var MIRROR = 'https://study-tool-06309.app.workbuddy.host/study-tool.js?sharecode=D5FNCE567N';
+  var ORIGIN = 'https://cdn.jsdelivr.net/gh/feng-419/iirose-ai-parse@main/study-tool.js';
 
   function onMirror(src) { return !!src && src.indexOf('//study-tool-06309.app.workbuddy.host/') > -1; }
 
@@ -2142,16 +2144,40 @@
     setTimeout(probe, 1200);
   }
 
-  /* 拉一份最新副本（带 _st 时间戳，绕过浏览器缓存） */
+  /* 拉一份最新副本（带 _st 时间戳，绕过缓存）。
+     镜像冷启动 / 网络抖动 / CDN 滞后时自动重试（最多 4 次，间隔递增）：
+     前两次走云端镜像，后两次换 jsDelivr 源站带时间戳兜底；
+     加载成功的副本会在 window.__studyTimerLastLoad 留下回执，避免无谓重试。 */
+  var probeTries = 0;
   function probe() {
     if (IS_PROBE || window.__studyTimerProbed) return;
     if (onMirror(SELFSRC)) return;         /* 本身就来自最新镜像，没什么可比的 */
     window.__studyTimerProbed = true;
-    var s = document.createElement('script');
-    s.src = MIRROR + '&_st=' + Date.now();
-    s.async = true;
-    s.onerror = function () {};
-    (document.head || document.documentElement).appendChild(s);
+    var me = window.__studyTimer;
+    (function attempt() {
+      if (window.__studyTimer !== me || probeTries >= 4) return;
+      probeTries++;
+      var t0 = Date.now();
+      var base = probeTries <= 2 ? MIRROR : ORIGIN;
+      var s = document.createElement('script');
+      s.src = base + (base.indexOf('?') > -1 ? '&' : '?') + '_st=' + Date.now() + '&_pn=' + probeTries;
+      s.async = true;
+      var settled = false;
+      function next() {
+        if (settled) return;
+        settled = true;
+        if (s.parentNode) s.parentNode.removeChild(s);
+        setTimeout(function () {
+          if (window.__studyTimer !== me) return;        /* 已被新版接管 */
+          var last = window.__studyTimerLastLoad;
+          if (last && last.at >= t0) return;             /* 最新副本已执行（同版本无需接管） */
+          attempt();
+        }, 700 * probeTries);
+      }
+      s.onload = next;
+      s.onerror = next;
+      (document.head || document.documentElement).appendChild(s);
+    })();
   }
 
   /* 被新版本接管前，把现场收拾干净：停表、停节拍器、落盘、摘监听、拆 DOM */
@@ -2195,6 +2221,9 @@
     destroy: destroy,
     state: function () { return S; }
   };
+
+  /* 执行回执：自更新探针据此判断“已拉到并执行了新副本”，同版本时不再重试 */
+  window.__studyTimerLastLoad = { version: VERSION, at: Date.now() };
 
   /* 同页面被加载第二次：新版本就接管，旧版本/同版本直接退场 */
   var prev = window.__studyTimer;
