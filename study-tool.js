@@ -1,5 +1,5 @@
 /*!
- * 学习计时 · Study Timer v5.4.1
+ * 学习计时 · Study Timer v5.4.2
  * 悬浮按钮 + 正计时 / 番茄循环 / 节拍器 + 记录表
  *
  * 三个模块，各自独立又互相联动：
@@ -17,12 +17,15 @@
  * 切分：每拍一套节奏型（等分 / 附点 / 切分 / 连音），按钮按当前分母画严格五线谱符号
  *       （x/2 以二分音符为一拍、x/4 四分、x/8 八分、x/16 十六分；细分音自动降级加符杠/符尾）。
  * 节拍器音色：数字（正弦 + 白噪瞬态，合成）/ 拟真（APK 内置 Traditional 采样，44.1kHz 原速内嵌）。
+ * 设置持久化：localStorage 主存档 + 独立设置快照 + Cookie 镜像按时间戳取最新；隐藏/离开即落盘；跨标签页同步。
  */
 (function () {
   'use strict';
 
-  var VERSION = '5.4.1';
+  var VERSION = '5.4.2';
   var KEY = 'wbStudyTimer.v4';
+  var CFGKEY = 'wbStudyTimer.cfg';     /* 设置快照（防旧版覆盖主存档） */
+  var CKEY = 'wbst1';                  /* Cookie 设置镜像（防平台清 localStorage） */
   var SEC = 1000;
   var MIN = 60000;
   var MIN_LOG = MIN;                  /* 不足 1 分钟不入账 */
@@ -297,11 +300,55 @@
     if (S.up.run && S.cy.run) foldPause(S.mode === 'up' ? 'cycle' : 'up');
   }
 
+  /* ---------- 本地持久化 ----------
+     localStorage 主存档（v5 全量）+ 独立设置快照 + Cookie 设置镜像。
+     平台清 localStorage、配额写满、或旧版本把主存档写回老结构时，都能从较新的一份恢复设置。
+     Cookie 只放设置/标签/界面模式（约几百字节），记录表仍只在 localStorage。 */
+  function readStore(k) {
+    try { var raw = localStorage.getItem(k); return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
+  }
+  function readCk() {
+    try {
+      var m = document.cookie.match(/(?:^|;\s*)wbst1=([^;]+)/);
+      return m ? JSON.parse(decodeURIComponent(m[1])) : null;
+    } catch (e) { return null; }
+  }
+  function writeCk(obj) {
+    try {
+      var v = encodeURIComponent(JSON.stringify(obj));
+      if (v.length > 3600) return;
+      document.cookie = CKEY + '=' + v + '; path=/; max-age=31536000; SameSite=Lax';
+    } catch (e) {}
+  }
+  function mergeSnap(d, snap) {
+    if (!snap || typeof snap !== 'object' || !snap.cfg || typeof snap.cfg !== 'object') return;
+    d.cfg = d.cfg && typeof d.cfg === 'object' ? d.cfg : {};
+    for (var k in CFG0) {
+      if (!Object.prototype.hasOwnProperty.call(CFG0, k)) continue;
+      if (snap.cfg[k] === undefined) continue;
+      if (snap.cfg[k] === null && k !== 'dark') continue;
+      d.cfg[k] = snap.cfg[k];
+    }
+    if (typeof snap.label === 'string') d.label = snap.label;
+    if (snap.mode === 'up' || snap.mode === 'cycle' || snap.mode === 'metro') d.mode = snap.mode;
+  }
+
   function load() {
     try {
-      var raw = localStorage.getItem(KEY);
-      if (!raw) return;
-      var d = JSON.parse(raw);
+      var d = readStore(KEY);
+      var sk = readStore(CFGKEY);
+      var ck = readCk();
+      if (!d && !sk && !ck) return;
+      if (!d || typeof d !== 'object' || Array.isArray(d)) d = {};
+      /* 三份快照按时间戳取最新设置；旧版无 ts 的主存档不会压过新写下的设置键/Cookie */
+      var snaps = [d, sk, ck], best = null, bts = -1;
+      for (var si = 0; si < snaps.length; si++) {
+        var sn = snaps[si];
+        if (!sn || typeof sn !== 'object' || !sn.cfg || typeof sn.cfg !== 'object') continue;
+        var sts = +sn.ts || 0;
+        if (sts > bts) { bts = sts; best = sn; }
+      }
+      if (best && best !== d) mergeSnap(d, best);
       if (d.cfg && d.cfg.cut === undefined && d.cfg.sub !== undefined) {
         d.cfg.cut = SUB_OLD[+d.cfg.sub] || 'q';
       }
@@ -361,21 +408,85 @@
     } catch (e) {}
   }
 
-  var saveT = 0;
+  var saveT = 0, saveDirty = false, lastSync = 0;
 
   function writeState() {
+    saveDirty = false;
+    var ts = Date.now();
+    var payload = {
+      v: 5, ts: ts, cfg: S.cfg, mode: S.mode,
+      up: S.up, cy: S.cy, mt: S.mt,
+      label: S.label, recs: S.recs, ui: S.ui
+    };
     try {
-      localStorage.setItem(KEY, JSON.stringify({
-        v: 5, cfg: S.cfg, mode: S.mode,
-        up: S.up, cy: S.cy, mt: S.mt,
-        label: S.label, recs: S.recs, ui: S.ui
-      }));
-    } catch (e) {}
+      localStorage.setItem(KEY, JSON.stringify(payload));
+    } catch (e) {
+      /* 配额不足 / 被禁用：裁掉旧记录再试一次主存档 */
+      try {
+        var slim = fill({}, payload);
+        slim.recs = S.recs.slice(-20);
+        localStorage.setItem(KEY, JSON.stringify(slim));
+      } catch (e2) {}
+    }
+    var snap = { ts: ts, cfg: S.cfg, mode: S.mode, label: S.label };
+    try { localStorage.setItem(CFGKEY, JSON.stringify(snap)); } catch (e3) {}
+    writeCk(snap);
   }
 
   function save() {
+    saveDirty = true;
     clearTimeout(saveT);
-    saveT = setTimeout(writeState, 180);
+    saveT = setTimeout(writeState, 120);
+  }
+
+  /* 页面隐藏 / 离开时同步落盘，避免改完设置立刻重进平台丢掉防抖窗口内的修改 */
+  function flush() {
+    clearTimeout(saveT);
+    saveT = 0;
+    if (saveDirty) writeState();
+  }
+
+  /* 另一个标签页 / iframe 改了设置：同步内存与界面，避免旧实例再用过期配置写回 */
+  function syncFromStorage(raw) {
+    try {
+      var d = JSON.parse(raw);
+      if (!d || typeof d !== 'object' || !d.cfg || typeof d.cfg !== 'object') return;
+      if (typeof d.ts === 'number') {
+        if (d.ts < lastSync) return;
+        lastSync = d.ts;
+      }
+      var k, v, diff = false;
+      for (k in CFG0) {
+        if (!Object.prototype.hasOwnProperty.call(CFG0, k)) continue;
+        v = d.cfg[k];
+        if (v === undefined) continue;
+        if (v === null && k !== 'dark') continue;
+        if (S.cfg[k] !== v) { diff = true; break; }
+      }
+      var lblDiff = typeof d.label === 'string' && d.label !== S.label;
+      var modeDiff = (d.mode === 'up' || d.mode === 'cycle' || d.mode === 'metro') && S.mode !== d.mode;
+      if (!diff && !lblDiff && !modeDiff) return;
+      for (k in CFG0) {
+        if (!Object.prototype.hasOwnProperty.call(CFG0, k)) continue;
+        v = d.cfg[k];
+        if (v === undefined) continue;
+        if (v === null && k !== 'dark') continue;
+        S.cfg[k] = v;
+      }
+      sanitize();
+      if (typeof d.label === 'string') {
+        S.label = d.label;
+        setInput(q('[data-role=label]'), S.label);
+      }
+      if (d.mode === 'up' || d.mode === 'cycle' || d.mode === 'metro') S.mode = d.mode;
+      applyTheme();
+      applyFabSize();
+      applyVolume();
+      placeFab(S.ui.x, S.ui.y);
+      if (isOpen()) placePanel(true);
+      renderCfg();
+      render();
+    } catch (e) {}
   }
 
   /* ---------------------------------------------------------- 时间 */
@@ -747,6 +858,7 @@
 
   var root, shadow, wrap, fab, fabT, panel, arc, fabArc, ticker = 0;
   var visHandler = null, mqObj = null, mqHandler = null, unlockHandler = null;
+  var saveVisHandler = null, storageHandler = null;
   var timerStage, metroStage, tActs, mActs, dotsEl, miniEl, nameEl, cyLongRow, cyExtra;
   var recDirty = true;                /* 记录只在数据变化时重建，避免计时刷新导致列表跳动 */
   var CIRC = 2 * Math.PI * 72;
@@ -1145,6 +1257,13 @@
       if (!document.hidden) render();
     };
     document.addEventListener('visibilitychange', visHandler);
+    saveVisHandler = function () { if (document.hidden) flush(); };
+    document.addEventListener('visibilitychange', saveVisHandler);
+    window.addEventListener('pagehide', flush);
+    storageHandler = function (e) {
+      if ((e.key === KEY || e.key === CFGKEY) && e.newValue) syncFromStorage(e.newValue);
+    };
+    window.addEventListener('storage', storageHandler);
   }
 
   function onDocClick(e) {
@@ -2194,6 +2313,9 @@
     document.removeEventListener('click', onDocClick, true);
     if (unlockHandler) document.removeEventListener('pointerdown', unlockHandler, true);
     window.removeEventListener('resize', onResize);
+    window.removeEventListener('pagehide', flush);
+    if (saveVisHandler) document.removeEventListener('visibilitychange', saveVisHandler);
+    if (storageHandler) window.removeEventListener('storage', storageHandler);
     if (visHandler) document.removeEventListener('visibilitychange', visHandler);
     if (mqObj && mqHandler) { try { mqObj.removeEventListener('change', mqHandler); } catch (e) {} }
     if (ac) { try { ac.close(); } catch (e) {} }
