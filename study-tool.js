@@ -1,5 +1,5 @@
 /*!
- * 学习计时 · Study Timer v5.0.0
+ * 学习计时 · Study Timer v5.2.1
  * 悬浮按钮 + 正计时 / 番茄循环 / 节拍器 + 记录表
  *
  * 三个模块，各自独立又互相联动：
@@ -11,11 +11,16 @@
  * 单文件、零依赖、Shadow DOM 隔离：<script src=".../study-tool.js"></script>
  * 地址固定即可：加载后去镜像自检版本，有新版就原地接管，<script src> 永远不用改。
  * 图标取自 Lucide（MIT）。节拍器调度：25ms 轮询 + AudioContext.currentTime 预排 120ms（抗漂移）。
+ * 拍号：分子 1–16、分母 2/4/8/16。乐理上分母是「以几分音符为一拍」，只能是 2 的幂，
+ *       现代记谱常用二分 / 四分 / 八分 / 十六分（全音符作一拍只存在于古代有量记谱，不作选项）。
+ *       BPM 以分母音符为单位；不注册任何全局键盘快捷键。
+ * 切分：每拍一套节奏型（等分 / 附点 / 切分 / 连音），按钮直接画五线谱符号，逐拍重复。
+ * 节拍器音色：数字（纯正弦短音）/ 拟真（木质共鸣体 + 带通噪声敲击头）。
  */
 (function () {
   'use strict';
 
-  var VERSION = '5.0.0';
+  var VERSION = '5.2.1';
   var KEY = 'wbStudyTimer.v4';
   var SEC = 1000;
   var MIN = 60000;
@@ -58,19 +63,127 @@
   var CFG0 = {
     focus: 25, brk: 5, longOn: false, long: 15, every: 4,
     sound: true, dark: null,
-    vol: 70,                          /* 全局音量 0–100 */
-    fabSize: 46,                      /* 悬浮按钮直径 px */
-    bpm: 96, beats: 4, sub: 1         /* 节拍器：速度 / 每小节拍数 / 每拍细分 */
+    vol: 70,                          /* 全局音量 0–100（1.5 次幂映射到 0–3.0 增益 + 限幅） */
+    fabSize: 56,                      /* 悬浮按钮直径 px：小 48 / 中 56 / 大 66 */
+    bpm: 96, num: 4, den: 4, cut: 'q',/* 节拍器：速度 / 分子 / 分母 / 每拍切分型 */
+    mtSound: 'digital'                /* 节拍器音色：digital 数字 / real 拟真 */
   };
   var LIMITS = {
     focus: [1, 120], brk: [1, 120], long: [1, 60], every: [2, 8],
-    bpm: [40, 240], vol: [0, 100]
+    bpm: [40, 240], vol: [0, 100], num: [1, 16]
   };
-  var FAB_SIZES = [40, 46, 54];
-  var BEATS_OK = [2, 3, 4, 6];
-  var SUB_OK = [1, 2, 3, 4];
-  var BEATS_LABEL = { 2: '2/4', 3: '3/4', 4: '4/4', 6: '6/8' };
-  var SUB_LABEL = { 1: '四分', 2: '八分', 3: '三连', 4: '十六' };
+  var FAB_SIZES = [48, 56, 66];
+  var FAB_OLD = { 40: 48, 46: 56, 54: 66 };
+  var DENS = [2, 4, 8, 16];
+
+  /* 拍号重音：复合拍子（x/8 且分子为 >=6 的 3 的倍数：6/8、9/8、12/8…）每 3 拍一组，
+     第 1 拍重音（1）、组头次重音（0.82）、其余弱拍（0.58）；其余按单拍子，仅第 1 拍重音。 */
+  function buildAccents(num, den) {
+    var acc = [], compound = den >= 8 && num >= 6 && num % 3 === 0;
+    for (var i = 0; i < num; i++) {
+      acc.push(i === 0 ? 1 : (compound && i % 3 === 0 ? 0.82 : 0.58));
+    }
+    return acc;
+  }
+  var METER_CACHE = {};
+  function getMeter(num, den) {
+    num = clamp(Math.round(+num || 4), 1, 16);
+    den = DENS.indexOf(+den) > -1 ? +den : 4;
+    var k = num + '/' + den;
+    if (!METER_CACHE[k]) METER_CACHE[k] = { num: num, den: den, label: k, accents: buildAccents(num, den) };
+    return METER_CACHE[k];
+  }
+
+  /* 切分型：把一拍（分母音符）分成若干份；parts 是每份占一拍的比例，onsets 由它累加得出。
+     覆盖等分（2/3/4/5）、附点长短、切分（16-8-16）与不规则组合（8+16+16）。 */
+  var CUTS = [
+    { id: 'q',    parts: [1] },
+    { id: 'e',    parts: [0.5, 0.5] },
+    { id: 't',    parts: [1 / 3, 1 / 3, 1 / 3], num: '3' },
+    { id: 's',    parts: [0.25, 0.25, 0.25, 0.25] },
+    { id: 'd16',  parts: [0.75, 0.25] },
+    { id: '16d',  parts: [0.25, 0.75] },
+    { id: 'e16',  parts: [0.5, 0.25, 0.25] },
+    { id: '16e',  parts: [0.25, 0.25, 0.5] },
+    { id: 'sync', parts: [0.25, 0.5, 0.25] },
+    { id: 'five', parts: [0.2, 0.2, 0.2, 0.2, 0.2], num: '5' }
+  ];
+  var CUT_MAP = {};
+  CUTS.forEach(function (c) {
+    var acc = 0;
+    c.onsets = c.parts.map(function (p) { var at = acc; acc += p; return at; });
+    CUT_MAP[c.id] = c;
+  });
+  var SUB_OLD = { 1: 'q', 2: 'e', 3: 't', 4: 's' };
+  var CUT_OLD = { dot: 'd16', dot2: '16d' };
+  var CUT_TIP = {
+    q: '四分', e: '八分 x 2', t: '三连音', s: '十六分 x 4',
+    d16: '附点八分 + 十六分', '16d': '十六分 + 附点八分',
+    e16: '八分 + 两个十六分', '16e': '两个十六分 + 八分',
+    sync: '十六分 + 八分 + 十六分', five: '五连音'
+  };
+  function cutOf(id) { return CUT_MAP[id] || CUT_MAP.q; }
+
+  /* 节奏符号：把一拍切分画成五线谱记谱（符头 / 符干 / 符杠 / 附点 / 连音数字）。
+     纯 SVG、随 currentColor 着色，不依赖字体里的音乐符号。 */
+  function rhythmSVG(parts, opt) {
+    opt = opt || {};
+    var W = 56, H = 30, L = 8, span = W - L - 6;
+    var yHead = 24.4, rx = 3.15, ry = 2.35;
+    var n = parts.length, x = [], i, acc = 0;
+    for (i = 0; i < n; i++) { x.push(L + acc * span); acc += parts[i]; }
+    var top = 7.2, stemTop = n > 1 ? top : 5.4;
+    var xs = [];
+    var out = '<svg class="rn" viewBox="0 0 ' + W + ' ' + H + '" aria-hidden="true">';
+    for (i = 0; i < n; i++) {
+      var px = +x[i].toFixed(2), sx = +(px + rx - 0.15).toFixed(2);
+      xs.push(sx);
+      out += '<ellipse cx="' + px + '" cy="' + yHead + '" rx="' + rx + '" ry="' + ry +
+        '" transform="rotate(-20 ' + px + ' ' + yHead + ')"/>';
+      out += '<path d="M' + sx + ' ' + (yHead - 0.4) + 'V' + stemTop + '"/>';
+      if (parts[i] >= 0.74) out += '<circle cx="' + (px + 5.5).toFixed(2) + '" cy="' + (yHead - 0.6) + '" r="1.15"/>';
+    }
+    if (n > 1) {
+      var x0 = xs[0], x1 = xs[n - 1];
+      out += '<rect x="' + x0 + '" y="' + top + '" width="' + (x1 - x0 + 1.45).toFixed(2) + '" height="2.05" rx="1.02"/>';
+      var groups = [], cur = null;
+      for (i = 0; i < n; i++) {
+        if (parts[i] <= 0.26) { if (!cur) { cur = []; groups.push(cur); } cur.push(i); } else cur = null;
+      }
+      for (var g = 0; g < groups.length; g++) {
+        var grp = groups[g];
+        if (grp.length >= 2) {
+          var a = xs[grp[0]], b = xs[grp[grp.length - 1]];
+          out += '<rect x="' + a + '" y="' + (top + 3.7) + '" width="' + (b - a + 1.45).toFixed(2) + '" height="1.95" rx="0.97"/>';
+        } else {
+          i = grp[0];
+          var sx0 = i === n - 1 ? xs[i] - 4.9 : xs[i];
+          out += '<rect x="' + sx0.toFixed(2) + '" y="' + (top + 3.7) + '" width="6.05" height="1.95" rx="0.97"/>';
+        }
+      }
+      if (opt.num) {
+        out += '<text x="' + ((x0 + x1) / 2).toFixed(2) + '" y="5.4" text-anchor="middle" font-size="6.4" font-weight="600">' + opt.num + '</text>';
+      }
+    }
+    return out + '</svg>';
+  }
+
+  /* BPM 单位音符：按分母画全 / 二分 / 四分 / 八分 / 十六分音符 */
+  function unitNoteSVG(den) {
+    var hollow = den <= 2;
+    var flags = den === 8 ? 1 : (den === 16 ? 2 : 0);
+    var out = '<svg class="unote" viewBox="0 0 16 24" aria-hidden="true">';
+    out += '<ellipse cx="6.2" cy="18.6" rx="3.7" ry="2.7" transform="rotate(-20 6.2 18.6)"' +
+      (hollow ? ' fill="none" stroke="currentColor" stroke-width="1.5"' : ' fill="currentColor"') + '/>';
+    if (den >= 2) {
+      out += '<path d="M9.3 18V3.6" stroke="currentColor" stroke-width="1.5" fill="none"/>';
+      for (var i = 0; i < flags; i++) {
+        var y = 3.6 + i * 4.3;
+        out += '<path d="M9.3 ' + y + 'c3.1 1.4 3.9 4.2 2.6 7.1" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round"/>';
+      }
+    }
+    return out + '</svg>';
+  }
 
   function fill(t, s) {
     for (var k in s) if (Object.prototype.hasOwnProperty.call(s, k)) t[k] = s[k];
@@ -99,9 +212,14 @@
       if (!Object.prototype.hasOwnProperty.call(LIMITS, k)) continue;
       c[k] = clamp(Math.round(+c[k] || CFG0[k]), LIMITS[k][0], LIMITS[k][1]);
     }
-    if (BEATS_OK.indexOf(c.beats) < 0) c.beats = CFG0.beats;
-    if (SUB_OK.indexOf(c.sub) < 0) c.sub = CFG0.sub;
-    if (FAB_SIZES.indexOf(c.fabSize) < 0) c.fabSize = CFG0.fabSize;
+    if (DENS.indexOf(+c.den) < 0) c.den = (+c.den === 1 ? 2 : CFG0.den); else c.den = +c.den;
+    if (!CUT_MAP[c.cut]) c.cut = CUT_OLD[c.cut] || CFG0.cut;
+    if (c.mtSound !== 'real') c.mtSound = 'digital';
+    delete c.beats;
+    if (FAB_SIZES.indexOf(c.fabSize) < 0) {
+      var mapped = FAB_OLD[c.fabSize];
+      c.fabSize = mapped && FAB_SIZES.indexOf(mapped) > -1 ? mapped : CFG0.fabSize;
+    }
     if (c.dark !== null) c.dark = !!c.dark;
     c.longOn = !!c.longOn;
     c.sound = !!c.sound;
@@ -140,6 +258,13 @@
       var raw = localStorage.getItem(KEY);
       if (!raw) return;
       var d = JSON.parse(raw);
+      if (d.cfg && d.cfg.cut === undefined && d.cfg.sub !== undefined) {
+        d.cfg.cut = SUB_OLD[+d.cfg.sub] || 'q';
+      }
+      if (d.cfg && d.cfg.beats !== undefined && d.cfg.num === undefined) {
+        if (+d.cfg.beats === 6) { d.cfg.num = 6; d.cfg.den = 8; }
+        else { d.cfg.num = clamp(+d.cfg.beats || 4, 1, 16); d.cfg.den = 4; }
+      }
       if (d.cfg) {
         for (var k in CFG0) {
           if (!Object.prototype.hasOwnProperty.call(CFG0, k)) continue;
@@ -278,7 +403,7 @@
     '--shadow:0 22px 58px -14px rgba(0,0,0,.62),0 2px 8px rgba(0,0,0,.35);}',
 
     /* 悬浮按钮：不透明实底 + 明确描边，保证浅色页面/浅色主题下也有对比 */
-    '.wrap .fab{position:fixed;width:var(--fab-size,46px);height:var(--fab-size,46px);border-radius:50%;display:grid;place-items:center;',
+    '.wrap .fab{position:fixed;width:var(--fab-size,56px);height:var(--fab-size,56px);border-radius:50%;display:grid;place-items:center;',
     'background:var(--fab-bg);color:var(--fab-fg);border:1.5px solid var(--fab-line);',
     /* 外圈一道对比环：浅色页面白底、深色页面黑底都能把按钮“抠”出来 */
     'box-shadow:0 0 0 1px var(--fab-rim),0 8px 22px -8px rgba(16,16,22,.34),0 1px 3px rgba(16,16,22,.14);',
@@ -292,11 +417,11 @@
     '.fab .track{fill:none;stroke:var(--fab-dot);stroke-width:2.5;}',
     '.fab .arc{fill:none;stroke:var(--accent);stroke-width:2.5;stroke-linecap:round;',
     'transition:stroke-dashoffset .35s linear,opacity .25s;}',
-    '.fab .glyph{width:calc(var(--fab-size,46px) * .456);height:calc(var(--fab-size,46px) * .456);fill:none;',
+    '.fab .glyph{width:calc(var(--fab-size,56px) * .456);height:calc(var(--fab-size,56px) * .456);fill:none;',
     'stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;position:relative;',
     'transition:color .2s,opacity .2s;}',
     '.fab .g-metro{display:none;}',
-    '.fab .t{display:none;font-size:calc(var(--fab-size,46px) * .206);font-weight:500;letter-spacing:.01em;',
+    '.fab .t{display:none;font-size:calc(var(--fab-size,56px) * .206);font-weight:500;letter-spacing:.01em;',
     'font-variant-numeric:tabular-nums;color:var(--accent);position:relative;}',
     '.fab.show-t .glyph{display:none;}',
     '.fab.show-t .t{display:block;}',
@@ -343,7 +468,7 @@
     'stroke-linecap:round;stroke-linejoin:round;}',
 
     /* 固定高度的内容区：三个视图共用，杜绝切换时面板跳动 */
-    '.body{flex:0 1 auto;min-height:0;height:364px;overflow-y:auto;overscroll-behavior:contain;padding:2px 12px 16px;}',
+    '.body{flex:0 1 auto;min-height:0;height:428px;overflow-y:auto;overscroll-behavior:contain;padding:2px 12px 16px;}',
     '.body::-webkit-scrollbar{width:0;height:0;}',
     '.view{display:none;}',
     '.view.is-on{display:block;animation:viewIn .22s ' + EASE + ' both;}',
@@ -397,12 +522,49 @@
     '.dots i{display:block;width:7px;height:7px;border-radius:50%;background:var(--field2);',
     'transition:background .1s,transform .12s,box-shadow .12s;}',
     '.dots i.acc{width:9px;height:9px;}',
+    '.dots i.sec{width:8px;height:8px;}',
     '.dots i.is-on{background:var(--accent);transform:scale(1.3);}',
     '.dots i.acc.is-on{transform:scale(1.45);box-shadow:0 0 0 3px var(--soft);}',
-    '.mcfg{display:flex;align-items:center;gap:8px;margin-top:4px;font-size:11.5px;color:var(--sub);}',
-    '.mcfg>.lab{flex:none;width:24px;}',
-    '.mcfg .seg{flex:1;padding:2px;border-radius:9px;}',
-    '.mcfg .seg button{padding:4px 0;font-size:11px;border-radius:7px;}',
+    '.dots i.sec.is-on{box-shadow:0 0 0 2px var(--soft);}',
+    /* 拍号：分子 1–16 步进 / 直接输入，分母 1-2-4-8-16 五档 */
+    '.mts{display:flex;align-items:center;gap:7px;margin-top:6px;font-size:11.5px;color:var(--sub);}',
+    '.mts>.lab{flex:none;width:24px;}',
+    '.tsnum{display:flex;align-items:center;gap:1px;background:var(--field);border-radius:8px;padding:1px;width:72px;flex:none;}',
+    '.tsnum button{width:21px;height:24px;border-radius:6px;color:var(--sub);font-size:13px;line-height:1;',
+    'display:grid;place-items:center;transition:background .15s,color .15s,transform .1s;}',
+    '.tsnum button:hover{background:var(--field2);color:var(--fg);}',
+    '.tsnum button:active{transform:scale(.9);}',
+    '.tsnum .numbox input{width:26px;height:24px;font-size:12px;}',
+    '.tslash{flex:none;color:var(--sub);font-size:13px;opacity:.8;margin:0 -1px;}',
+    '.tden{flex:1;display:flex;gap:2px;background:var(--field);border-radius:8px;padding:2px;min-width:0;}',
+    '.tden button{flex:1;min-width:0;height:22px;border-radius:6px;color:var(--sub);font-size:10.5px;font-weight:500;',
+    'line-height:22px;text-align:center;font-variant-numeric:tabular-nums;transition:background .15s,color .15s,transform .1s;}',
+    '.tden button:hover{color:var(--fg);}',
+    '.tden button:active{transform:scale(.95);}',
+    '.tden button.is-on{background:var(--solid);color:var(--fg);box-shadow:0 1px 3px rgba(19,19,26,.1);}',
+    '.wrap[data-theme=dark] .tden button.is-on{background:var(--field2);box-shadow:none;}',
+
+    /* 节拍器：BPM 可直接输入；切分型 5×2 网格 */
+    '.bpmwrap{position:relative;display:inline-block;line-height:1.06;}',
+    '.bpmval{width:94px;padding:0;border:0;outline:none;background:none;text-align:center;font:inherit;',
+    'font-size:38px;font-weight:300;line-height:1.06;letter-spacing:.005em;font-variant-numeric:tabular-nums;',
+    'color:inherit;border-radius:10px;-webkit-appearance:none;appearance:none;transition:background .15s;}',
+    '.bpmval:focus{background:var(--field);}',
+    '.bpmunit{position:absolute;right:0;bottom:7px;font-size:13px;line-height:1;color:var(--sub);pointer-events:none;display:flex;align-items:flex-end;}',
+    '.bpmunit .unote{width:11px;height:17px;display:block;}',
+    '.mcut{display:block;margin-top:5px;}',
+    '.cuthead{display:flex;align-items:baseline;gap:8px;margin-bottom:4px;font-size:11.5px;color:var(--sub);}',
+    '.cuthead>.lab{flex:none;width:24px;}',
+    '.cutgrid{display:grid;grid-template-columns:repeat(5,1fr);gap:3px;}',
+    '.cutgrid button{height:31px;padding:2px 4px;border-radius:7px;background:var(--field);color:var(--sub);',
+    'display:grid;place-items:center;transition:background .15s,color .15s,transform .1s;}',
+    '.cutgrid .rn{width:100%;height:100%;display:block;overflow:visible;}',
+    '.cutgrid .rn ellipse,.cutgrid .rn rect,.cutgrid .rn circle{fill:currentColor;}',
+    '.cutgrid .rn path{fill:none;stroke:currentColor;stroke-width:1.45;stroke-linecap:round;}',
+    '.cutgrid .rn text{fill:currentColor;stroke:none;}',
+    '.cutgrid button:hover{background:var(--field2);color:var(--fg);}',
+    '.cutgrid button:active{transform:scale(.95);}',
+    '.cutgrid button.is-on{background:var(--soft);color:var(--accent);font-weight:500;}',
 
     '.acts2{display:flex;gap:7px;margin-top:12px;margin-bottom:10px;}',
     '.btn{border-radius:11px;font-size:13.5px;font-weight:500;height:38px;text-align:center;',
@@ -415,17 +577,28 @@
     '.btn.alt[disabled]{opacity:.32;cursor:default;}',
     '.btn.alt[disabled]:hover{background:var(--field);}',
 
-    /* 番茄同界面配置条：专注 / 休息步进 */
-    '.mini{display:flex;align-items:center;gap:6px;margin:0 0 9px;}',
+    /* 番茄同界面配置条：专注 / 休息 / 长休息（数值可直接输入） */
+    '.mini{display:flex;align-items:center;gap:6px;margin:0 0 8px;}',
     '.mini-g{display:flex;align-items:center;gap:5px;flex:1;min-width:0;font-size:11.5px;color:var(--sub);}',
     '.mini-g>span{flex:none;}',
     '.mini-step{flex:1;display:flex;align-items:center;justify-content:space-between;gap:1px;',
-    'background:var(--field);border-radius:8px;padding:1px;}',
+    'background:var(--field);border-radius:8px;padding:1px;min-width:0;}',
     '.mini-step button{width:20px;height:22px;border-radius:6px;color:var(--sub);font-size:13px;line-height:1;',
-    'display:grid;place-items:center;transition:background .15s,color .15s,transform .1s;}',
+    'flex:none;display:grid;place-items:center;transition:background .15s,color .15s,transform .1s;}',
     '.mini-step button:hover{background:var(--field2);color:var(--fg);}',
     '.mini-step button:active{transform:scale(.9);}',
-    '.mini-step b{min-width:26px;text-align:center;font-size:11.5px;font-weight:500;font-variant-numeric:tabular-nums;}',
+    '.numbox{flex:1;min-width:0;display:flex;align-items:baseline;justify-content:center;gap:1px;}',
+    '.numbox input{width:23px;height:22px;border:0;border-radius:5px;background:none;outline:none;padding:0;',
+    'text-align:center;font-size:11.5px;font-weight:500;font-variant-numeric:tabular-nums;color:var(--fg);',
+    '-webkit-appearance:none;appearance:none;transition:background .15s,box-shadow .15s;}',
+    '.numbox input:focus{background:var(--solid);box-shadow:0 0 0 1px var(--accent);}',
+    '.numbox i{font-style:normal;font-size:10.5px;color:var(--sub);flex:none;}',
+    '.cy-longrow{display:flex;align-items:center;justify-content:space-between;height:24px;margin:0 0 2px;',
+    'font-size:11.5px;color:var(--sub);}',
+    '.cy-longrow .sw{transform:scale(.9);transform-origin:right center;}',
+    '.cy-extra{overflow:hidden;max-height:0;opacity:0;transition:max-height .24s ' + EASE + ',opacity .18s;}',
+    '.view[data-view=timer].has-long .cy-extra{max-height:38px;opacity:1;}',
+    '.cy-extra .mini{margin:6px 0 0;}',
 
     '.name{display:flex;align-items:center;gap:6px;margin-top:auto;padding:8px 10px;border-radius:10px;',
     'background:var(--field);transition:background .15s;}',
@@ -464,13 +637,14 @@
     '.none svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.3;opacity:.5;',
     'stroke-linecap:round;stroke-linejoin:round;}',
 
-    /* 设置：统一行距，不再按是否长休息压缩/撑开选项间距 */
-    '.row2{display:flex;align-items:center;justify-content:space-between;padding:5px 0;',
+    /* 设置：行距固定，不随内容压缩 */
+    '.row2{display:flex;align-items:center;justify-content:space-between;padding:11px 0;',
     'border-bottom:1px solid var(--line);font-size:12.5px;}',
-    '.row2:last-of-type,.row2.row2-last{border-bottom:0;}',
+    '.row2:last-of-type{border-bottom:0;}',
     '.view[data-view=settings].is-on,.view[data-view=timer].is-on{display:flex;flex-direction:column;min-height:100%;}',
-    '.longbox{overflow:hidden;max-height:0;opacity:0;visibility:hidden;transition:max-height .24s ' + EASE + ',opacity .2s,visibility 0s .24s;}',
-    '.view[data-view=settings]:not(.no-long) .longbox{max-height:96px;opacity:1;visibility:visible;transition:max-height .24s ' + EASE + ',opacity .2s,visibility 0s;}',
+    '.setwrap{flex:1;display:flex;flex-direction:column;}',
+    '.setsec{font-size:10px;color:var(--sub);letter-spacing:.14em;opacity:.85;padding:12px 0 3px;}',
+    '.setsec:first-child{padding-top:2px;}',
     '.step{display:flex;align-items:center;gap:1px;background:var(--field);border-radius:9px;padding:1px;}',
     '.step button{width:22px;height:22px;border-radius:7px;color:var(--sub);font-size:13px;line-height:1;',
     'display:grid;place-items:center;transition:background .15s,color .15s,transform .1s;}',
@@ -497,7 +671,7 @@
     'border:2px solid var(--accent);box-shadow:0 1px 3px rgba(0,0,0,.2);}',
     '.seg.size{padding:2px;border-radius:9px;width:104px;flex:none;}',
     '.seg.size button{padding:0;height:22px;line-height:22px;font-size:11px;border-radius:7px;}',
-    '.foot{display:flex;align-items:center;justify-content:flex-end;padding-top:6px;margin-top:auto;font-size:11px;}',
+    '.foot{flex:none;display:flex;align-items:center;justify-content:flex-end;padding-top:6px;margin-top:auto;font-size:11px;}',
     '.mark{font-size:13px;color:var(--sub);opacity:.55;letter-spacing:.12em;user-select:none;-webkit-user-select:none;}',
 
     '@media (prefers-reduced-motion:reduce){.wrap *{animation:none!important;transition:none!important;}}',
@@ -525,7 +699,7 @@
 
   var root, shadow, wrap, fab, fabT, panel, arc, fabArc, ticker = 0;
   var visHandler = null, mqObj = null, mqHandler = null;
-  var timerStage, metroStage, tActs, mActs, dotsEl, miniEl, nameEl;
+  var timerStage, metroStage, tActs, mActs, dotsEl, miniEl, nameEl, cyLongRow, cyExtra;
   var recDirty = true;                /* 记录只在数据变化时重建，避免计时刷新导致列表跳动 */
   var CIRC = 2 * Math.PI * 72;
   var FCIRC = 2 * Math.PI * 20.5;
@@ -601,7 +775,7 @@
       '<button class="badj left" type="button" data-bpm="-1" aria-label="降低速度">−</button>',
       '<button class="badj right" type="button" data-bpm="1" aria-label="提高速度">+</button>',
       '<div class="readout">',
-      '<div class="time bpmval" data-role="bpmVal">96</div>',
+      '<div class="bpmwrap"><input class="time bpmval" type="text" inputmode="numeric" maxlength="3" data-num="bpm" aria-label="速度 BPM" value="96"><span class="bpmunit" data-role="bpmUnit">♩</span></div>',
       '<div class="st"><i></i><span data-role="mSt">4/4 · 四分</span></div>',
       '</div></div>',
 
@@ -619,27 +793,59 @@
       /* 番茄同界面配置 */
       '<div class="mini" data-role="cyCfg" hidden>',
       '<div class="mini-g"><span>专注</span><div class="mini-step" data-step="focus">',
-      '<button type="button" data-d="-1">−</button><b data-role="cyFocus">25′</b><button type="button" data-d="1">+</button></div></div>',
+      '<button type="button" data-d="-1" aria-label="减少专注时长">−</button>',
+      '<span class="numbox"><input type="text" inputmode="numeric" maxlength="3" data-num="focus" aria-label="专注分钟" value="25"><i>分</i></span>',
+      '<button type="button" data-d="1" aria-label="增加专注时长">+</button></div></div>',
       '<div class="mini-g"><span>休息</span><div class="mini-step" data-step="brk">',
-      '<button type="button" data-d="-1">−</button><b data-role="cyBrk">5′</b><button type="button" data-d="1">+</button></div></div>',
+      '<button type="button" data-d="-1" aria-label="减少休息时长">−</button>',
+      '<span class="numbox"><input type="text" inputmode="numeric" maxlength="3" data-num="brk" aria-label="休息分钟" value="5"><i>分</i></span>',
+      '<button type="button" data-d="1" aria-label="增加休息时长">+</button></div></div>',
+      '</div>',
+      '<div class="cy-longrow" data-role="cyLongRow" hidden>',
+      '<span>长休息</span>',
+      '<label class="sw"><input type="checkbox" data-role="longOn"><i></i></label>',
+      '</div>',
+      '<div class="cy-extra" data-role="cyExtra" hidden>',
+      '<div class="mini">',
+      '<div class="mini-g"><span>长休</span><div class="mini-step" data-step="long">',
+      '<button type="button" data-d="-1" aria-label="减少长休息时长">−</button>',
+      '<span class="numbox"><input type="text" inputmode="numeric" maxlength="2" data-num="long" aria-label="长休息分钟" value="15"><i>分</i></span>',
+      '<button type="button" data-d="1" aria-label="增加长休息时长">+</button></div></div>',
+      '<div class="mini-g"><span>每</span><div class="mini-step" data-step="every">',
+      '<button type="button" data-d="-1" aria-label="减少轮数">−</button>',
+      '<span class="numbox"><input type="text" inputmode="numeric" maxlength="1" data-num="every" aria-label="每几轮长休息" value="4"><i>轮</i></span>',
+      '<button type="button" data-d="1" aria-label="增加轮数">+</button></div></div>',
+      '</div>',
       '</div>',
 
       /* 节拍器配置 */
-      '<div class="mcfg" data-role="mCfg1" hidden>',
+      '<div class="mts" data-role="mCfg1" hidden>',
       '<span class="lab">拍号</span>',
-      '<div class="seg" data-role="beatSeg">',
-      '<button type="button" data-beats="2">2/4</button>',
-      '<button type="button" data-beats="3">3/4</button>',
-      '<button type="button" data-beats="4">4/4</button>',
-      '<button type="button" data-beats="6">6/8</button>',
+      '<div class="tsnum" data-step="num">',
+      '<button type="button" data-d="-1" aria-label="减少分子">-</button>',
+      '<span class="numbox"><input type="text" inputmode="numeric" maxlength="2" data-num="num" aria-label="拍号分子" value="4"></span>',
+      '<button type="button" data-d="1" aria-label="增加分子">+</button>',
+      '</div>',
+      '<span class="tslash">/</span>',
+      '<div class="tden" data-role="denSeg">',
+      '<button type="button" data-den="2" title="二分音符">2</button>',
+      '<button type="button" data-den="4" title="四分音符">4</button>',
+      '<button type="button" data-den="8" title="八分音符">8</button>',
+      '<button type="button" data-den="16" title="十六分音符">16</button>',
       '</div></div>',
-      '<div class="mcfg" data-role="mCfg2" hidden>',
-      '<span class="lab">细分</span>',
-      '<div class="seg" data-role="subSeg">',
-      '<button type="button" data-sub="1">四分</button>',
-      '<button type="button" data-sub="2">八分</button>',
-      '<button type="button" data-sub="3">三连</button>',
-      '<button type="button" data-sub="4">十六</button>',
+      '<div class="mcut" data-role="mCfg2" hidden>',
+      '<div class="cuthead"><span class="lab">切分</span></div>',
+      '<div class="cutgrid" data-role="cutGrid">',
+      '<button type="button" data-cut="q"></button>',
+      '<button type="button" data-cut="e"></button>',
+      '<button type="button" data-cut="t"></button>',
+      '<button type="button" data-cut="s"></button>',
+      '<button type="button" data-cut="d16"></button>',
+      '<button type="button" data-cut="16d"></button>',
+      '<button type="button" data-cut="e16"></button>',
+      '<button type="button" data-cut="16e"></button>',
+      '<button type="button" data-cut="sync"></button>',
+      '<button type="button" data-cut="five"></button>',
       '</div></div>',
 
       '<label class="name" data-role="nameField">' + IC.tag +
@@ -653,31 +859,27 @@
       '<div data-role="recList"></div>',
       '</div>',
 
-      /* 设置 */
+      /* 设置：只留通用项；番茄全部配置在番茄循环界面 */
       '<div class="view" data-view="settings">',
-      '<div class="row2"><span>专注时长</span><div class="step" data-step="focus">',
-      '<button type="button" data-d="-1">−</button><b data-role="vFocus">25</b><button type="button" data-d="1">+</button></div></div>',
-      '<div class="row2"><span>休息时长</span><div class="step" data-step="brk">',
-      '<button type="button" data-d="-1">−</button><b data-role="vBrk">5</b><button type="button" data-d="1">+</button></div></div>',
-      '<div class="row2"><span>长休息</span>',
-      '<label class="sw"><input type="checkbox" data-role="longOn"><i></i></label></div>',
-      '<div class="longbox" data-role="longbox">',
-      '<div class="row2"><span>长休息时长</span><div class="step" data-step="long">',
-      '<button type="button" data-d="-1">−</button><b data-role="vLong">15</b><button type="button" data-d="1">+</button></div></div>',
-      '<div class="row2"><span>每几轮长休息</span><div class="step" data-step="every">',
-      '<button type="button" data-d="-1">−</button><b data-role="vEvery">4</b><button type="button" data-d="1">+</button></div></div>',
-      '</div>',
+      '<div class="setwrap">',
+      '<div class="setsec">声音</div>',
       '<div class="row2"><span>音量</span><div class="vol">',
       '<input type="range" min="0" max="100" step="5" data-role="vol" aria-label="音量"><b data-role="vVol">70</b></div></div>',
-      '<div class="row2"><span>悬浮按钮</span><div class="seg size" data-role="sizeSeg">',
-      '<button type="button" data-size="40">小</button>',
-      '<button type="button" data-size="46">中</button>',
-      '<button type="button" data-size="54">大</button>',
-      '</div></div>',
       '<div class="row2"><span>提示音</span>',
       '<label class="sw"><input type="checkbox" data-role="sound"><i></i></label></div>',
-      '<div class="row2 row2-last"><span>深色模式</span>',
+      '<div class="row2"><span>节拍器音色</span><div class="seg size" data-role="mtSndSeg">',
+      '<button type="button" data-mtsnd="digital">数字</button>',
+      '<button type="button" data-mtsnd="real">拟真</button>',
+      '</div></div>',
+      '<div class="setsec">外观</div>',
+      '<div class="row2"><span>悬浮按钮</span><div class="seg size" data-role="sizeSeg">',
+      '<button type="button" data-size="48">小</button>',
+      '<button type="button" data-size="56">中</button>',
+      '<button type="button" data-size="66">大</button>',
+      '</div></div>',
+      '<div class="row2"><span>深色模式</span>',
       '<label class="sw"><input type="checkbox" data-role="dark"><i></i></label></div>',
+      '</div>',
       '<div class="foot"><span class="mark">風</span></div>',
       '</div>',
 
@@ -693,6 +895,8 @@
     dotsEl = panel.querySelector('[data-role=dots]');
     miniEl = panel.querySelector('[data-role=cyCfg]');
     nameEl = panel.querySelector('[data-role=nameField]');
+    cyLongRow = panel.querySelector('[data-role=cyLongRow]');
+    cyExtra = panel.querySelector('[data-role=cyExtra]');
 
     bind();
     (document.body || document.documentElement).appendChild(root);
@@ -763,11 +967,24 @@
       });
     });
 
-    Array.prototype.forEach.call(panel.querySelectorAll('[data-beats]'), function (b) {
-      b.addEventListener('click', function () { setBeats(+b.getAttribute('data-beats')); });
+    Array.prototype.forEach.call(panel.querySelectorAll('[data-den]'), function (b) {
+      b.addEventListener('click', function () { setDen(+b.getAttribute('data-den')); });
     });
-    Array.prototype.forEach.call(panel.querySelectorAll('[data-sub]'), function (b) {
-      b.addEventListener('click', function () { setSub(+b.getAttribute('data-sub')); });
+    Array.prototype.forEach.call(panel.querySelectorAll('[data-cut]'), function (b) {
+      b.addEventListener('click', function () { setCut(b.getAttribute('data-cut')); });
+    });
+    Array.prototype.forEach.call(panel.querySelectorAll('[data-mtsnd]'), function (b) {
+      b.addEventListener('click', function () {
+        var v = b.getAttribute('data-mtsnd');
+        if ((v !== 'digital' && v !== 'real') || S.cfg.mtSound === v) return;
+        S.cfg.mtSound = v;
+        wakeAudio();
+        if (S.mt.run) metroResync();
+        var c = audio();
+        if (c) metroClick(c.currentTime + 0.04, 0, 0);
+        renderCfg();
+        save();
+      });
     });
 
     /* 悬浮按钮大小 */
@@ -788,13 +1005,42 @@
     lb.value = S.label;
     lb.addEventListener('input', function () { S.label = lb.value.trim(); save(); });
 
-    /* 步进器（设置页与番茄同界面配置条共用） */
+    /* 步进器（番茄同界面配置） */
     Array.prototype.forEach.call(panel.querySelectorAll('[data-step]'), function (box) {
       var k = box.getAttribute('data-step');
       Array.prototype.forEach.call(box.querySelectorAll('button[data-d]'), function (b) {
         b.addEventListener('click', function () {
           bumpCfg(k, parseInt(b.getAttribute('data-d'), 10));
         });
+      });
+    });
+
+    /* 数值直接输入：专注 / 休息 / 长休 / 轮数 / BPM。
+       Enter 或失焦提交，Esc 还原，↑↓ 步进；只接受数字并即时过滤。 */
+    Array.prototype.forEach.call(panel.querySelectorAll('[data-num]'), function (inp) {
+      var key = inp.getAttribute('data-num');
+      inp.addEventListener('focus', function () {
+        setTimeout(function () { try { inp.select(); } catch (e) {} }, 0);
+      });
+      inp.addEventListener('input', function () {
+        var v = String(inp.value).replace(/[^\d]/g, '').slice(0, 3);
+        if (v !== inp.value) inp.value = v;
+      });
+      inp.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); inp.blur(); }
+        else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); syncNum(inp, key); inp.blur(); }
+        else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          changeCfg(key, (+S.cfg[key] || 0) + (e.key === 'ArrowUp' ? 1 : -1));
+          syncNum(inp, key);
+          try { inp.select(); } catch (x) {}
+        }
+      });
+      inp.addEventListener('blur', function () {
+        var raw = String(inp.value).replace(/[^\d]/g, '');
+        if (raw === '') { syncNum(inp, key); return; }
+        changeCfg(key, parseInt(raw, 10));
+        syncNum(inp, key);
       });
     });
 
@@ -831,37 +1077,12 @@
       save();
     });
 
-    document.addEventListener('keydown', onKey, true);
     document.addEventListener('click', onDocClick, true);
     window.addEventListener('resize', onResize, { passive: true });
     visHandler = function () {
       if (!document.hidden) render();
     };
     document.addEventListener('visibilitychange', visHandler);
-  }
-
-  function realTarget(e) {
-    var p = e.composedPath && e.composedPath();
-    return (p && p.length) ? p[0] : e.target;
-  }
-
-  function onKey(e) {
-    if (!isOpen()) return;
-    var t = realTarget(e);
-    if (t && ((t.tagName === 'INPUT' || t.tagName === 'TEXTAREA') || t.isContentEditable)) return;
-    if (e.code === 'Space' || e.key === ' ') {
-      e.preventDefault();
-      e.stopPropagation();
-      if (S.mode === 'metro') toggleMetro();
-      else toggleTimerActive();
-    } else if (e.key === 'Escape') {
-      e.stopPropagation();
-      close();
-    } else if (S.mode === 'metro' && S.ui.view === 'timer' && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
-      e.preventDefault();
-      e.stopPropagation();
-      setBpm(S.cfg.bpm + (e.key === 'ArrowUp' ? 1 : -1));
-    }
   }
 
   function onDocClick(e) {
@@ -1107,17 +1328,32 @@
     recDirty = true;
   }
 
-  function bumpCfg(k, d) {
+  function changeCfg(k, v) {
     var lim = LIMITS[k];
     if (!lim) return;
-    var v = clamp((+S.cfg[k] || 0) + d, lim[0], lim[1]);
-    if (v === S.cfg[k]) return;
+    v = clamp(Math.round(+v || 0), lim[0], lim[1]);
+    if (k === 'num') { setTimeSig(v, S.cfg.den); return; }
+    if (v === S.cfg[k]) { renderCfg(); return; }
+    if (k === 'bpm') {
+      S.cfg.bpm = v;
+      if (S.mt.run) metroResync();
+      renderCfg();
+      render();
+      save();
+      return;
+    }
     var wasFresh = !S.cy.run && fresh();      /* 必须在改 cfg 之前判断 */
     S.cfg[k] = v;
     if (wasFresh) S.cy.remain = cyTotal();
     renderCfg();
     render();
     save();
+  }
+
+  function bumpCfg(k, d) {
+    var lim = LIMITS[k];
+    if (!lim) return;
+    changeCfg(k, (+S.cfg[k] || 0) + d);
   }
 
   function setMode(mode) {
@@ -1132,37 +1368,36 @@
 
   /* ---------------------------------------------------------- 节拍器 */
 
-  var mtTimer = 0, mtNext = 0, mtStep = 0, mtBeat = -1, mtUi = [], mtVoices = [];
+  /* 刻度模型：BPM 以拍号分母音符为一拍；切分型把一拍分成若干份（onsets 是每份在拍内的起点 0–1）。
+     mtBeatStart 是当前拍在 AudioContext 时钟上的起点；事件时间 = mtBeatStart + onset × 拍长。 */
+  var mtTimer = 0, mtBeatStart = 0, mtBeatIdx = 0, mtEvtIdx = 0, mtBeat = -1, mtUi = [], mtVoices = [];
+
+  function meterOf() { return getMeter(S.cfg.num, S.cfg.den); }
 
   function metroStatusText() {
-    var s = (BEATS_LABEL[S.cfg.beats] || '4/4') + ' · ' + (SUB_LABEL[S.cfg.sub] || '四分');
-    if (S.mt.run && mtBeat >= 0) s += ' · 第 ' + (mtBeat + 1) + ' 拍';
-    return s;
+    return meterOf().label;
   }
 
-  function setBpm(v) {
-    var b = clamp(Math.round(v), LIMITS.bpm[0], LIMITS.bpm[1]);
-    if (b === S.cfg.bpm) return;
-    S.cfg.bpm = b;
+  function setBpm(v) { changeCfg('bpm', v); }
+
+  function setTimeSig(num, den) {
+    num = clamp(Math.round(+num || 4), 1, 16);
+    if (DENS.indexOf(+den) < 0) den = S.cfg.den; else den = +den;
+    if (S.cfg.num === num && S.cfg.den === den) { renderCfg(); return; }
+    S.cfg.num = num;
+    S.cfg.den = den;
+    if (S.mt.run) metroResync();
     renderCfg();
     render();
     save();
   }
 
-  function setBeats(v) {
-    if (BEATS_OK.indexOf(v) < 0 || S.cfg.beats === v) return;
-    S.cfg.beats = v;
-    if (mtBeat >= v) mtBeat = 0;
-    if (S.mt.run) mtStep = 0;
-    renderCfg();
-    render();
-    save();
-  }
+  function setDen(v) { setTimeSig(S.cfg.num, v); }
 
-  function setSub(v) {
-    if (SUB_OK.indexOf(v) < 0 || S.cfg.sub === v) return;
-    S.cfg.sub = v;
-    if (S.mt.run) mtStep = 0;
+  function setCut(id) {
+    if (!CUT_MAP[id] || S.cfg.cut === id) return;
+    S.cfg.cut = id;
+    if (S.mt.run) metroResync();
     renderCfg();
     render();
     save();
@@ -1172,15 +1407,32 @@
     if (S.mt.run) metroStop(); else metroStart();
   }
 
+  /* 停掉已排进 lookahead 的声音与视觉定时器，节拍网格从下一拍重新起算 */
+  function metroResync() {
+    for (var i = 0; i < mtUi.length; i++) clearTimeout(mtUi[i]);
+    mtUi = [];
+    for (var j = 0; j < mtVoices.length; j++) { try { mtVoices[j].stop(0); } catch (e) {} }
+    mtVoices = [];
+    mtBeatIdx = 0;
+    mtEvtIdx = 0;
+    mtBeat = -1;
+    var c = audio();
+    mtBeatStart = (S.mt.run && c) ? c.currentTime + 0.05 : 0;
+    if (fab) fab.classList.remove('beat-a', 'beat-b');
+    if (metroStage) metroStage.classList.remove('beat-a', 'beat-b');
+    updateMetroBeat(false);
+  }
+
   function metroStart() {
     if (S.mt.run) return;
     wakeAudio();
     var c = audio();
     S.mt.run = true;
-    mtStep = 0;
+    mtBeatIdx = 0;
+    mtEvtIdx = 0;
     mtBeat = -1;
     if (c) {
-      mtNext = c.currentTime + 0.06;
+      mtBeatStart = c.currentTime + 0.06;
       mtTimer = setInterval(metroSched, 25);
       metroSched();
     }
@@ -1198,6 +1450,9 @@
     mtUi = [];
     for (var j = 0; j < mtVoices.length; j++) { try { mtVoices[j].stop(0); } catch (e) {} }
     mtVoices = [];
+    mtBeatIdx = 0;
+    mtEvtIdx = 0;
+    mtBeatStart = 0;
     mtBeat = -1;
     if (fab) fab.classList.remove('beat-a', 'beat-b');
     if (metroStage) metroStage.classList.remove('beat-a', 'beat-b');
@@ -1211,19 +1466,35 @@
     if (!S.mt.run) return;
     var c = audio();
     if (!c) return;
-    /* 休眠 / 切后台回来，不补打一串过去拍 */
-    if (mtNext < c.currentTime - 0.05) mtNext = c.currentTime + 0.03;
-    var ahead = document.hidden ? 1.4 : 0.12;
+    var bd = 60 / S.cfg.bpm;              /* 一拍的时长（分母音符） */
+    var m = meterOf();
+    var onsets = cutOf(S.cfg.cut).onsets;
+    var ahead = document.hidden ? 1.2 : 0.12;
+    var now = c.currentTime;              /* 本次轮询固定一个“现在”，避免循环中被时间追着跑 */
+    /* 休眠 / 切后台回来：下一个事件已落后 0.2s 以上，就从干净拍头重新起算，不补放过去拍。
+       注意只能按“下一个事件时间”判断，不能按拍头判断——否则拍内子切分还没到点就会被误重置。 */
+    var nextT = mtBeatStart + onsets[mtEvtIdx] * bd;
+    if (nextT < now - 0.2) {
+      mtBeatStart = now + 0.04;
+      mtBeatIdx = 0;
+      mtEvtIdx = 0;
+      mtBeat = -1;
+    }
     var guard = 0;
-    while (mtNext < c.currentTime + ahead && guard++ < 48) {
-      var sub = S.cfg.sub, beats = S.cfg.beats;
-      var bar = sub * beats;
-      if (mtStep >= bar) mtStep = 0;
-      var beat = Math.floor(mtStep / sub), si = mtStep % sub;
-      metroClick(mtNext, beat, si);
-      queueBeat(mtNext, beat);
-      mtStep++;
-      mtNext += 60 / S.cfg.bpm / sub;
+    while (guard++ < 128) {
+      var t = mtBeatStart + onsets[mtEvtIdx] * bd;
+      if (t >= now + ahead) break;
+      if (t >= now - 0.045) {
+        metroClick(t, mtBeatIdx, mtEvtIdx);
+        if (mtEvtIdx === 0) queueBeat(t, mtBeatIdx);
+      }
+      mtEvtIdx++;
+      if (mtEvtIdx >= onsets.length) {
+        mtEvtIdx = 0;
+        mtBeatIdx++;
+        if (mtBeatIdx >= m.num) mtBeatIdx = 0;
+        mtBeatStart += bd;
+      }
     }
   }
 
@@ -1232,17 +1503,18 @@
     if (!c) return;
     var ms = Math.max(0, (time - c.currentTime) * 1000);
     var id = setTimeout(function () {
+      if (!S.mt.run) return;
       mtBeat = beat;
       updateMetroBeat(true);
     }, ms);
     mtUi.push(id);
-    if (mtUi.length > 24) mtUi.shift();
+    if (mtUi.length > 48) mtUi.shift();
   }
 
   /* 面板节拍点 + 状态文字 + 悬浮按钮舞台脉冲 */
   function updateMetroBeat(pulse) {
-    var beats = S.cfg.beats;
-    var on = (S.mt.run && mtBeat >= 0 && mtBeat < beats) ? mtBeat : -1;
+    var m = meterOf();
+    var on = (S.mt.run && mtBeat >= 0 && mtBeat < m.num) ? mtBeat : -1;
     if (dotsEl) {
       for (var i = 0; i < dotsEl.children.length; i++) cls(dotsEl.children[i], 'is-on', i === on);
     }
@@ -1328,6 +1600,8 @@
     toggleEl(mActs, !mt);
     toggleEl(dotsEl, !mt);
     toggleEl(miniEl, !cy);
+    toggleEl(cyLongRow, !cy);
+    toggleEl(cyExtra, !cy);
     toggleEl(nameEl, mt);
     toggleEl(q('[data-role=mCfg1]'), !mt);
     toggleEl(q('[data-role=mCfg2]'), !mt);
@@ -1355,7 +1629,7 @@
         setAttr(arc, 'stroke-dashoffset', String(CIRC * (1 - ratio)));
       }
     } else {
-      setText(q('[data-role=bpmVal]'), String(S.cfg.bpm));
+      setInput(q('[data-num=bpm]'), String(S.cfg.bpm));
       setText(q('[data-role=mPrimary]'), S.mt.run ? '停止' : '开始');
     }
 
@@ -1374,7 +1648,7 @@
     else if (S.mt.run) txt = String(S.cfg.bpm);
     if (txt) setText(fabT, txt);
     cls(fab, 'show-t', !!txt);
-    setAttr(fab, 'data-run', (S.up.run || S.cy.run) ? '1' : '0');
+    setAttr(fab, 'data-run', anyRunning() ? '1' : '0');
 
     var showRing = S.cy.run || (S.mode === 'cycle' && !S.up.run);
     setAttr(fab, 'data-ring', showRing ? '1' : '0');
@@ -1387,6 +1661,16 @@
   /* 只在值变化时写 DOM：每秒 4 次刷新也不产生多余回流 */
   function setText(el, v) {
     if (el && el.textContent !== v) el.textContent = v;
+  }
+  /* 输入框：正在输入（聚焦）时不覆盖用户的内容 */
+  function setInput(el, v) {
+    if (!el) return;
+    var focused = (shadow && shadow.activeElement === el) || document.activeElement === el;
+    if (focused) return;
+    if (el.value !== v) el.value = v;
+  }
+  function syncNum(inp, key) {
+    if (inp) inp.value = String(S.cfg[key]);
   }
   function setAttr(el, k, v) {
     if (el && el.getAttribute(k) !== v) el.setAttribute(k, v);
@@ -1418,14 +1702,20 @@
     setText(txt, text);
   }
 
-  var dotBeats = 0;
+  var dotKey = '';
   function renderDots() {
     if (!dotsEl) return;
-    if (dotBeats !== S.cfg.beats) {
-      dotBeats = S.cfg.beats;
+    var m = meterOf();
+    var key = m.label;
+    if (dotKey !== key) {
+      dotKey = key;
       var h = '';
-      for (var i = 0; i < dotBeats; i++) h += '<i' + (i === 0 ? ' class="acc"' : '') + '></i>';
+      for (var i = 0; i < m.num; i++) {
+        var cl = i === 0 ? ' class="acc"' : (m.accents[i] > 0.7 ? ' class="sec"' : '');
+        h += '<i' + cl + '></i>';
+      }
       dotsEl.innerHTML = h;
+      dotsEl.style.gap = m.num > 10 ? '5px' : '';
     }
     updateMetroBeat(false);
   }
@@ -1477,12 +1767,14 @@
   function renderCfg() {
     if (!panel) return;
     var c = S.cfg;
-    setText(q('[data-role=cyFocus]'), c.focus + '′');
-    setText(q('[data-role=cyBrk]'), c.brk + '′');
-    setText(q('[data-role=vFocus]'), String(c.focus));
-    setText(q('[data-role=vBrk]'), String(c.brk));
-    setText(q('[data-role=vLong]'), String(c.long));
-    setText(q('[data-role=vEvery]'), String(c.every));
+    var m = meterOf();
+
+    setInput(q('[data-num=num]'), String(c.num));
+    setInput(q('[data-num=focus]'), String(c.focus));
+    setInput(q('[data-num=brk]'), String(c.brk));
+    setInput(q('[data-num=long]'), String(c.long));
+    setInput(q('[data-num=every]'), String(c.every));
+    setInput(q('[data-num=bpm]'), String(c.bpm));
 
     var lo = q('[data-role=longOn]');
     if (lo && lo.checked !== !!c.longOn) lo.checked = !!c.longOn;
@@ -1492,8 +1784,8 @@
     var wantDark = isDark();
     if (dk && dk.checked !== wantDark) dk.checked = wantDark;
 
-    var sv = panel.querySelector('[data-view=settings]');
-    if (sv) sv.classList.toggle('no-long', !c.longOn);
+    var tv = panel.querySelector('[data-view=timer]');
+    if (tv) tv.classList.toggle('has-long', !!c.longOn);
 
     var vol = q('[data-role=vol]');
     if (vol) {
@@ -1505,12 +1797,28 @@
     Array.prototype.forEach.call(panel.querySelectorAll('[data-size]'), function (b) {
       cls(b, 'is-on', +b.getAttribute('data-size') === c.fabSize);
     });
-    Array.prototype.forEach.call(panel.querySelectorAll('[data-beats]'), function (b) {
-      cls(b, 'is-on', +b.getAttribute('data-beats') === c.beats);
+    Array.prototype.forEach.call(panel.querySelectorAll('[data-den]'), function (b) {
+      cls(b, 'is-on', +b.getAttribute('data-den') === c.den);
     });
-    Array.prototype.forEach.call(panel.querySelectorAll('[data-sub]'), function (b) {
-      cls(b, 'is-on', +b.getAttribute('data-sub') === c.sub);
+    Array.prototype.forEach.call(panel.querySelectorAll('[data-cut]'), function (b) {
+      var id = b.getAttribute('data-cut');
+      var ct = cutOf(id);
+      if (!b.getAttribute('data-glyph')) {
+        b.innerHTML = rhythmSVG(ct.parts, { num: ct.num });
+        b.setAttribute('data-glyph', id);
+      }
+      var tip = CUT_TIP[id] || '';
+      if (b.title !== tip) { b.title = tip; b.setAttribute('aria-label', tip); }
+      cls(b, 'is-on', id === c.cut);
     });
+    Array.prototype.forEach.call(panel.querySelectorAll('[data-mtsnd]'), function (b) {
+      cls(b, 'is-on', b.getAttribute('data-mtsnd') === c.mtSound);
+    });
+    var bu = q('[data-role=bpmUnit]');
+    if (bu && bu.getAttribute('data-den') !== String(m.den)) {
+      bu.innerHTML = unitNoteSVG(m.den);
+      bu.setAttribute('data-den', String(m.den));
+    }
     var mSt = q('[data-role=mSt]');
     if (mSt) setText(mSt, metroStatusText());
   }
@@ -1527,15 +1835,17 @@
   function applyTheme() { wrap.setAttribute('data-theme', isDark() ? 'dark' : 'light'); }
 
   function applyFabSize() {
-    if (wrap) wrap.style.setProperty('--fab-size', (S.cfg.fabSize || 46) + 'px');
+    if (wrap) wrap.style.setProperty('--fab-size', (S.cfg.fabSize || 56) + 'px');
   }
 
-  var ac = null, master = null, noiseBuf = null;
+  var ac = null, master = null, comp = null, noiseBuf = null;
 
+  /* 音量映射：0–100 → 0–3.0 增益（+9.5 dB），后级压缩器当限幅用，避免削波。
+     100 时比旧版（0.9 增益上限）大一倍以上。 */
   function applyVolume() {
     if (!master) return;
     var v = clamp(S.cfg.vol, 0, 100);
-    master.gain.value = Math.pow(v / 100, 1.4) * 0.9;
+    master.gain.value = Math.pow(v / 100, 1.5) * 3.0;
   }
 
   function audio() {
@@ -1545,14 +1855,26 @@
       if (!C) return null;
       ac = new C();
       master = ac.createGain();
-      master.connect(ac.destination);
+      try {
+        comp = ac.createDynamicsCompressor();
+        comp.threshold.value = -2;
+        comp.knee.value = 4;
+        comp.ratio.value = 12;
+        comp.attack.value = 0.002;
+        comp.release.value = 0.15;
+        master.connect(comp);
+        comp.connect(ac.destination);
+      } catch (e2) {
+        comp = null;
+        master.connect(ac.destination);
+      }
       applyVolume();
       /* 白噪瞬态（节拍器 click 的“咔”头） */
       var len = Math.floor(ac.sampleRate * 0.03);
       noiseBuf = ac.createBuffer(1, len, ac.sampleRate);
       var data = noiseBuf.getChannelData(0);
       for (var i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
-    } catch (e) { ac = null; master = null; return null; }
+    } catch (e) { ac = null; master = null; comp = null; return null; }
     return ac;
   }
 
@@ -1625,17 +1947,21 @@
     else if (name === 'del') pop(c, t);
   }
 
-  /* 节拍器 click：高频正弦 + 高通白噪瞬态（清脆、短促、无文件）
-     重拍(1) 1568Hz 最响；6/8 的第四拍 1318Hz 次重；普通拍 1046Hz；细分 880Hz 更轻 */
+  /* 节拍器 click：按设置分两种音色。
+     digital 数字：高频正弦 + 高通白噪瞬态（清脆、短促、无文件）
+       重拍(1.0) 1568Hz；次重(>=.8) 1318Hz；普通拍 1046Hz；切分音 880Hz 更轻。
+     real 拟真：木质机械节拍器——带音高下坠的三角波木质共鸣体 + 正弦泛音 + 带通噪声敲击头，
+       重拍更亮更长，次重稍低，普通拍短而干，切分音更高更轻。 */
   function metroClick(t, beat, si) {
     var c = audio();
     if (!c || !master) return;
-    var beats = S.cfg.beats;
+    if (S.cfg.mtSound === 'real') { woodClick(c, t, beat, si); return; }
+    var m = meterOf();
     var level, freq;
     if (si === 0) {
-      if (beat === 0) { level = 1; freq = 1568; }
-      else if (beats === 6 && beat === 3) { level = 0.8; freq = 1318; }
-      else { level = 0.64; freq = 1046; }
+      var acc = m.accents[beat] || 0.62;
+      level = acc;
+      freq = acc === 1 ? 1568 : (acc >= 0.8 ? 1318 : 1046);
     } else {
       level = 0.34;
       freq = 880;
@@ -1668,6 +1994,63 @@
       ns.connect(hp).connect(ng).connect(out);
       ns.start(t);
       ns.stop(t + 0.03);
+      mtVoices.push(ns);
+    }
+    if (mtVoices.length > 16) mtVoices.splice(0, mtVoices.length - 16);
+  }
+
+  function woodClick(c, t, beat, si) {
+    var m = meterOf();
+    var base, dur, lvl;
+    if (si === 0) {
+      var acc = m.accents[beat] || 0.58;
+      lvl = acc === 1 ? 1 : (acc >= 0.8 ? 0.86 : 0.64);
+      base = acc === 1 ? 1180 : (acc >= 0.8 ? 1040 : 920);
+      dur = acc === 1 ? 0.095 : (acc >= 0.8 ? 0.075 : 0.058);
+    } else {
+      lvl = 0.34; base = 1680; dur = 0.036;
+    }
+    var out = c.createGain();
+    out.gain.value = lvl * 0.62;
+    out.connect(master);
+
+    /* 木质共鸣体：起音瞬间音高上冲再落回，衰减极快 */
+    var o = c.createOscillator(), g = c.createGain();
+    o.type = 'triangle';
+    o.frequency.setValueAtTime(base * 1.55, t);
+    o.frequency.exponentialRampToValueAtTime(base, t + 0.018);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(1, t + 0.0018);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(out);
+    o.start(t); o.stop(t + dur + 0.03);
+    mtVoices.push(o);
+
+    /* 二次泛音：木头“板”的清脆边缘，衰减更快 */
+    var o2 = c.createOscillator(), g2 = c.createGain();
+    o2.type = 'sine';
+    o2.frequency.setValueAtTime(base * 2.02, t);
+    g2.gain.setValueAtTime(0.0001, t);
+    g2.gain.exponentialRampToValueAtTime(0.42, t + 0.0015);
+    g2.gain.exponentialRampToValueAtTime(0.0001, t + dur * 0.55);
+    o2.connect(g2).connect(out);
+    o2.start(t); o2.stop(t + dur + 0.03);
+    mtVoices.push(o2);
+
+    /* 敲击瞬态：带通噪声（中心频率随重/轻变化），给“咔”的木质感 */
+    if (noiseBuf) {
+      var ns = c.createBufferSource();
+      ns.buffer = noiseBuf;
+      var bp = c.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(si === 0 ? 2600 : 3400, t);
+      bp.Q.setValueAtTime(1.1, t);
+      var ng = c.createGain();
+      ng.gain.setValueAtTime(0.0001, t);
+      ng.gain.exponentialRampToValueAtTime(0.85, t + 0.0016);
+      ng.gain.exponentialRampToValueAtTime(0.0001, t + 0.016);
+      ns.connect(bp).connect(ng).connect(out);
+      ns.start(t); ns.stop(t + 0.03);
       mtVoices.push(ns);
     }
     if (mtVoices.length > 16) mtVoices.splice(0, mtVoices.length - 16);
@@ -1720,16 +2103,15 @@
     clearTimeout(saveT);
     clearTimeout(flashT);
     writeState();
-    document.removeEventListener('keydown', onKey, true);
     document.removeEventListener('click', onDocClick, true);
     window.removeEventListener('resize', onResize);
     if (visHandler) document.removeEventListener('visibilitychange', visHandler);
     if (mqObj && mqHandler) { try { mqObj.removeEventListener('change', mqHandler); } catch (e) {} }
     if (ac) { try { ac.close(); } catch (e) {} }
-    ac = null; master = null; noiseBuf = null;
+    ac = null; master = null; comp = null; noiseBuf = null;
     if (root && root.parentNode) root.parentNode.removeChild(root);
     root = shadow = wrap = fab = fabT = panel = arc = fabArc = null;
-    timerStage = metroStage = tActs = mActs = dotsEl = miniEl = nameEl = null;
+    timerStage = metroStage = tActs = mActs = dotsEl = miniEl = nameEl = cyLongRow = cyExtra = null;
   }
 
   var api = {
