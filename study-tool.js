@@ -1,5 +1,5 @@
 /*!
- * 学习计时 · Study Timer v5.4.2
+ * 学习计时 · Study Timer v5.4.3
  * 悬浮按钮 + 正计时 / 番茄循环 / 节拍器 + 记录表
  *
  * 三个模块，各自独立又互相联动：
@@ -22,7 +22,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '5.4.2';
+  var VERSION = '5.4.3';
   var KEY = 'wbStudyTimer.v4';
   var CFGKEY = 'wbStudyTimer.cfg';     /* 设置快照（防旧版覆盖主存档） */
   var CKEY = 'wbst1';                  /* Cookie 设置镜像（防平台清 localStorage） */
@@ -151,7 +151,7 @@
     var txt = seg.map(function (q) { return q.n > 1 ? q.w + ' × ' + q.n : q.w; }).join(' + ');
     if (c.num) txt = c.num + ' 连音（' + txt + '）';
     return txt + ' · 每拍';
-  }  function cutOf(id) { return CUT_MAP[id] || CUT_MAP.q; }
+  }
 
   /* 节奏符号：按当前拍号分母把一拍切分画成严格的五线谱记谱。
      den=4 时一拍是四分音符：e=两个八分（1 层符杠），s=四个十六分（2 层），d16=附点八分+十六分；
@@ -162,7 +162,7 @@
     opt = opt || {};
     var W = 56, H = 34, L = 8, span = 42;
     var yHead = 27.2, rx = 3.1, ry = 2.25, stemW = 1.45;
-    var top = 6.6, gap = 3.15, bh = 2.0, stub = 5.6, flagW = 2.75;
+    var top = 6.6, gap = 3.15, bh = 2.0, stub = 5.6;
     var den = +opt.den || 4;
     var n = parts.length, i, k, acc = 0;
     var xs = [], sx = [], beams = [], dotted = [];
@@ -288,7 +288,11 @@
   }
 
   function normalizeRuntime() {
-    if (!S.cfg.longOn && S.cy.phase === 'long') S.cy.phase = 'brk';
+    if (!S.cfg.longOn && S.cy.phase === 'long') {
+      S.cy.phase = 'brk';
+      if (S.cy.run && S.cy.endAt) S.cy.endAt = Math.min(S.cy.endAt, Date.now() + cyTotal());
+      else if (!S.cy.run && S.cy.remain > cyTotal()) S.cy.remain = cyTotal();
+    }
     if (S.cy.remain <= 0 && !S.cy.run) S.cy.remain = cyTotal();
     if (S.up.run && !S.up.startAt) S.up.run = false;
     if (S.cy.run) {
@@ -309,7 +313,7 @@
   }
   function readCk() {
     try {
-      var m = document.cookie.match(/(?:^|;\s*)wbst1=([^;]+)/);
+      var m = document.cookie.match(new RegExp('(?:^|;\\s*)' + CKEY + '=([^;]+)'));
       return m ? JSON.parse(decodeURIComponent(m[1])) : null;
     } catch (e) { return null; }
   }
@@ -455,24 +459,18 @@
         if (d.ts < lastSync) return;
         lastSync = d.ts;
       }
-      var k, v, diff = false;
+      var k, v, apply = null;
       for (k in CFG0) {
         if (!Object.prototype.hasOwnProperty.call(CFG0, k)) continue;
         v = d.cfg[k];
         if (v === undefined) continue;
         if (v === null && k !== 'dark') continue;
-        if (S.cfg[k] !== v) { diff = true; break; }
+        if (S.cfg[k] !== v) { if (!apply) apply = {}; apply[k] = v; }
       }
       var lblDiff = typeof d.label === 'string' && d.label !== S.label;
       var modeDiff = (d.mode === 'up' || d.mode === 'cycle' || d.mode === 'metro') && S.mode !== d.mode;
-      if (!diff && !lblDiff && !modeDiff) return;
-      for (k in CFG0) {
-        if (!Object.prototype.hasOwnProperty.call(CFG0, k)) continue;
-        v = d.cfg[k];
-        if (v === undefined) continue;
-        if (v === null && k !== 'dark') continue;
-        S.cfg[k] = v;
-      }
+      if (!apply && !lblDiff && !modeDiff) return;
+      if (apply) for (k in apply) if (Object.prototype.hasOwnProperty.call(apply, k)) S.cfg[k] = apply[k];
       sanitize();
       if (typeof d.label === 'string') {
         S.label = d.label;
@@ -804,12 +802,6 @@
     '.setwrap{flex:1;display:flex;flex-direction:column;}',
     '.setsec{font-size:10px;color:var(--sub);letter-spacing:.14em;opacity:.85;padding:12px 0 3px;}',
     '.setsec:first-child{padding-top:2px;}',
-    '.step{display:flex;align-items:center;gap:1px;background:var(--field);border-radius:9px;padding:1px;}',
-    '.step button{width:22px;height:22px;border-radius:7px;color:var(--sub);font-size:13px;line-height:1;',
-    'display:grid;place-items:center;transition:background .15s,color .15s,transform .1s;}',
-    '.step button:hover{background:var(--field2);color:var(--fg);}',
-    '.step button:active{transform:scale(.9);}',
-    '.step b{min-width:40px;text-align:center;font-size:12px;font-weight:500;font-variant-numeric:tabular-nums;}',
     '.sw{position:relative;width:34px;height:19px;flex:none;cursor:pointer;display:block;}',
     '.sw input{position:absolute;opacity:0;width:0;height:0;}',
     '.sw i{position:absolute;inset:0;border-radius:999px;background:var(--field2);transition:background .2s;}',
@@ -1062,11 +1054,11 @@
     (document.body || document.documentElement).appendChild(root);
   }
 
-  function q(s) { return panel.querySelector(s); }
+  function q(s) { return panel ? panel.querySelector(s) : null; }
 
   /* ---------------------------------------------------------- 事件 */
 
-  var drag = null, fabPtr = false;
+  var drag = null, fabPtr = false, holdEnds = [], recLockT = 0, probeT = 0;
 
   function bind() {
     fab.addEventListener('pointerdown', onDown);
@@ -1098,7 +1090,7 @@
       recDirty = true;
       sfx('del');
       save();
-      setTimeout(function () { recLock = false; renderRecords(true); }, 190);
+      recLockT = setTimeout(function () { recLock = false; renderRecords(true); }, 190);
     });
 
     /* 分段：切换界面展示的模块（不打断任何正在运行的东西） */
@@ -1125,6 +1117,7 @@
         }, 380);
       });
       function end() { clearTimeout(holdT); clearInterval(repT); holdT = repT = 0; }
+      holdEnds.push(end);
       b.addEventListener('pointerup', end);
       b.addEventListener('pointerleave', end);
       b.addEventListener('pointercancel', end);
@@ -1876,6 +1869,8 @@
     } else if (S.mode === 'up') {
       if (S.up.run) { want += ' live'; text = '计时中'; }
       else text = S.up.elapsed === 0 && !S.up.run ? '从 0 开始' : '已暂停';
+    } else if (S.mode === 'metro') {
+      if (S.mt.run) { want += ' live'; text = '节拍器运行中'; } else text = '节拍器';
     } else {
       if (S.cy.run) want += ' live';
       if (S.cy.phase === 'focus') text = (S.cy.run ? '专注中' : '专注') + ' · ' + phaseMin() + ' 分钟';
@@ -1951,7 +1946,6 @@
   function renderCfg() {
     if (!panel) return;
     var c = S.cfg;
-    var m = meterOf();
 
     setInput(q('[data-num=num]'), String(c.num));
     setInput(q('[data-num=focus]'), String(c.focus));
@@ -2060,7 +2054,12 @@
 
   function wakeAudio() {
     var c = audio();
-    if (c && c.state === 'suspended') { try { c.resume(); } catch (e) {} }
+    if (c && c.state === 'suspended') {
+      try {
+        var p = c.resume();
+        if (p && p.catch) p.catch(function () {});
+      } catch (e) {}
+    }
   }
 
   /* 单音：短促正弦，带指数衰减 */
@@ -2260,7 +2259,7 @@
         mqObj.addEventListener('change', mqHandler);
       } catch (e) {}
     }
-    setTimeout(probe, 1200);
+    probeT = setTimeout(probe, 1200);
   }
 
   /* 拉一份最新副本（带 _st 时间戳，绕过缓存）。
@@ -2309,6 +2308,10 @@
     mtVoices = [];
     clearTimeout(saveT);
     clearTimeout(flashT);
+    clearTimeout(probeT); probeT = 0;
+    clearTimeout(recLockT); recLockT = 0;
+    for (var h = 0; h < holdEnds.length; h++) { try { holdEnds[h](); } catch (e) {} }
+    holdEnds = [];
     writeState();
     document.removeEventListener('click', onDocClick, true);
     if (unlockHandler) document.removeEventListener('pointerdown', unlockHandler, true);
@@ -2323,6 +2326,7 @@
     if (root && root.parentNode) root.parentNode.removeChild(root);
     root = shadow = wrap = fab = fabT = panel = arc = fabArc = null;
     timerStage = metroStage = tActs = mActs = dotsEl = miniEl = nameEl = cyLongRow = cyExtra = null;
+    if (window.__studyTimer === api) { window.__studyTimer = null; window.StudyTimer = null; }
   }
 
   var api = {
